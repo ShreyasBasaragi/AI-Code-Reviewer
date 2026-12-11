@@ -56,6 +56,18 @@ def create_app(path=None, *, start_worker=True):
     worker = Worker(store)
     signing_key = secrets.token_bytes(32)
 
+    # Comma-separated exact hostnames, without scheme or path. Keep localhost
+    # as the default for local development; set the Render hostname in the
+    # service environment when deploying.
+    allowed_hosts = {
+        item.strip().lower()
+        for item in os.getenv(
+            "CODEMENTOR_ALLOWED_HOSTS", "localhost,127.0.0.1"
+        ).split(",")
+        if item.strip()
+    }
+    public_origin = os.getenv("CODEMENTOR_PUBLIC_ORIGIN", "").rstrip("/")
+
     @asynccontextmanager
     async def lifespan(app):
         if start_worker:
@@ -73,20 +85,52 @@ def create_app(path=None, *, start_worker=True):
         host = request.headers.get("host", "").lower()
         session = request.cookies.get("critique_session", "")
         csrf = hmac.new(signing_key, session.encode(), hashlib.sha256).hexdigest()
-        origin = request.headers.get("origin")
-        valid = (
-            len(request.headers.getlist("host")) == 1
-            and re.fullmatch(r"(localhost|127\.0\.0\.1)(:\d{1,5})?", host)
-            and (not origin or origin == f"{request.url.scheme}://{host}")
+        origin = request.headers.get("origin", "").rstrip("/")
+
+        # Reject duplicate Host headers and accept only explicitly configured
+        # hosts (or loopback hosts for local development).
+        local_host = bool(
+            re.fullmatch(r"(localhost|127\.0\.0\.1)(:\d{1,5})?", host)
         )
+        host_valid = (
+            len(request.headers.getlist("host")) == 1
+            and (host in allowed_hosts or local_host)
+        )
+
+        # Render terminates HTTPS before forwarding requests to this process,
+        # so compare the browser Origin to the configured public HTTPS origin
+        # rather than request.url.scheme. Local development remains supported.
+        local_origin = bool(
+            re.fullmatch(
+                r"https?://(localhost|127\.0\.0\.1)(:\d{1,5})?", origin
+            )
+        )
+        origin_valid = (
+            not origin or origin == public_origin or local_origin
+        )
+
+        valid = host_valid and origin_valid
         if request.method not in ("GET", "HEAD"):
+            # Browser state-changing requests must carry both a valid Origin
+            # and the CSRF token issued by /api/session.
             valid = (
                 valid
-                and session
+                and bool(origin)
+                and bool(session)
                 and hmac.compare_digest(
                     csrf.encode(), request.headers.get("x-csrf-token", "").encode()
                 )
             )
+            print(
+    "REQUEST DEBUG:",
+    "host=", repr(host),
+    "allowed_hosts=", repr(sorted(allowed_hosts)),
+    "host_valid=", host_valid,
+    "origin=", repr(origin),
+    "public_origin=", repr(public_origin),
+    "origin_valid=", origin_valid,
+)
+
         if not valid:
             response = JSONResponse(
                 {"detail": "Request rejected. Reload CodeMentor."}, 403
@@ -133,7 +177,13 @@ def create_app(path=None, *, start_worker=True):
     @app.get("/api/session")
     def session(request: Request, response: Response):
         sid = request.cookies.get("critique_session") or secrets.token_hex(32)
-        response.set_cookie("critique_session", sid, httponly=True, samesite="strict")
+        response.set_cookie(
+            "critique_session",
+            sid,
+            httponly=True,
+            secure=bool(public_origin.startswith("https://")),
+            samesite="strict",
+        )
         rows = store.rows("SELECT account FROM connection")
         return {
             "csrf": hmac.new(signing_key, sid.encode(), hashlib.sha256).hexdigest(),
