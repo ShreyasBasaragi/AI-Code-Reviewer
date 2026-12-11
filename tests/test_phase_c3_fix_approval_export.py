@@ -151,8 +151,6 @@ def test_approval_and_export_do_not_call_model_or_retriever(monkeypatch):
         raise AssertionError("approval/export must be local operations")
 
     monkeypatch.setattr(orchestrator, "_get_llm", forbidden)
-    from rag import retrieve
-    monkeypatch.setattr(retrieve, "retrieve_evidence", forbidden)
     accepted = orchestrator.accept_fix(verified(make_candidate())).candidate
     orchestrator.export_fix(accepted)
 

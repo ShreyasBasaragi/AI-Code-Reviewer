@@ -20,9 +20,9 @@ def configured_provider_name(task: str = "review") -> str:
     if snapshot["generation"] > 0:
         name = snapshot[f"{task}_provider"]
     elif task == "fix":
-        name = os.getenv("AI_CODE_REVIEWER_FIX_PROVIDER", "groq").strip().casefold()
+        name = os.getenv("AI_CODE_REVIEWER_FIX_PROVIDER", "qwen_local").strip().casefold()
     else:
-        name = os.getenv("AI_CODE_REVIEWER_PROVIDER", "groq").strip().casefold()
+        name = os.getenv("AI_CODE_REVIEWER_PROVIDER", "qwen_local").strip().casefold()
     return "qwen_local" if name == "qwen" else name
 
 
@@ -40,6 +40,24 @@ def get_provider(name: str, *, settings: dict[str, Any] | None = None):
     secret_fingerprint = hashlib.sha256(secret.encode("utf-8")).hexdigest() if isinstance(secret, str) else None
     key = (normalized, generation, settings.get("model"), settings.get("temperature"),
            secret_fingerprint)
+    if normalized == "qwen_local":
+        # Reuse GPU weights across the picker and worker when their effective configs match.
+        from dataclasses import replace
+        from pathlib import Path
+        from llm.qwen_peft import QwenRuntimeConfig
+
+        config = QwenRuntimeConfig.from_environment()
+        if settings:
+            config = replace(
+                config,
+                base_model=settings.get("base_model", config.base_model),
+                base_model_id=settings.get("base_model", config.base_model_id),
+                adapter_dir=Path(settings.get("adapter_path", config.adapter_dir)),
+                temperature=settings.get("temperature", config.temperature),
+                max_new_tokens=settings.get("max_output_tokens") or config.max_new_tokens,
+                max_fix_new_tokens=settings.get("max_output_tokens") or config.max_fix_new_tokens,
+            )
+        key = (normalized, config)
     with _provider_lock:
         provider = _providers.get(key)
         if provider is None:
@@ -54,25 +72,7 @@ def get_provider(name: str, *, settings: dict[str, Any] | None = None):
                 )
             else:
                 from llm.qwen_client import QwenLLM
-                from dataclasses import replace
-                from pathlib import Path
-                from llm.qwen_peft import QwenRuntimeConfig
-
-                if not settings:
-                    provider = QwenLLM()
-                else:
-                    config = QwenRuntimeConfig.from_environment()
-                    updates = {
-                        "base_model": settings.get("base_model", config.base_model),
-                        "base_model_id": settings.get("base_model", config.base_model_id),
-                        "adapter_dir": Path(settings.get("adapter_path", config.adapter_dir)),
-                        "temperature": settings.get("temperature", config.temperature),
-                    }
-                    if settings.get("max_output_tokens") is not None:
-                        updates.update(max_new_tokens=settings["max_output_tokens"],
-                                       max_fix_new_tokens=settings["max_output_tokens"])
-                    config = replace(config, **updates)
-                    provider = QwenLLM(runtime_config=config)
+                provider = QwenLLM(runtime_config=config) if settings else QwenLLM()
             _providers[key] = provider
         return provider
 

@@ -117,7 +117,7 @@ export type GitHubPRReview = {
 export type GitHubActionRecord = {
   action_id: string
   finding_id: string
-  action_type: 'review_comment' | 'autonomous_fix' | 'policy_decision'
+  action_type: 'review_comment' | 'autonomous_fix' | 'policy_decision' | 'hunk_review'
   publication_status: string
   policy_decision: {
     action: string
@@ -209,9 +209,6 @@ export type ProviderConnectivity = {
 
 export type GitHubCredentialStatus = {
   github_token_configured: boolean | null
-  github_actions_token_configured: boolean | null
-  github_candidate_staging_token_configured?: boolean | null
-  github_autonomous_commit_token_configured?: boolean | null
   webhook_secret_configured: boolean | null
   persistent_storage_available: boolean
   storage_mode: string

@@ -1,4 +1,4 @@
-# Critique frontend
+# CodeMentor frontend
 
 React + Vite + TypeScript client for the existing FastAPI review and fix API.
 The editor is a lightweight textarea with a safe, React-rendered Python syntax

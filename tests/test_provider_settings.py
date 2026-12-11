@@ -63,6 +63,7 @@ def test_invalid_admin_payload_does_not_echo_rejected_secret(monkeypatch):
 def test_unconsented_hosted_review_is_blocked_before_provider_construction(monkeypatch):
     import llm.provider_settings as settings_module
 
+    monkeypatch.setenv("AI_CODE_REVIEWER_PROVIDER", "groq")
     monkeypatch.setenv("AI_CODE_REVIEWER_SOURCE_SHARING_CONSENT", "false")
     monkeypatch.setattr(settings_module, "PROVIDER_SETTINGS", ProviderSettingsStore())
     client = TestClient(create_app())
@@ -126,7 +127,7 @@ def test_explicit_groq_connectivity_uses_models_list_without_inference(monkeypat
     import llm.provider_settings as settings_module
 
     store = ProviderSettingsStore()
-    store.update({"groq_api_key": "gsk_" + "w" * 40, "source_sharing_consent": True})
+    store.update({"review_provider": "groq", "groq_api_key": "gsk_" + "w" * 40, "source_sharing_consent": True})
     monkeypatch.setattr(settings_module, "PROVIDER_SETTINGS", store)
     calls = []
 

@@ -457,8 +457,8 @@ class WebhookDeliveryStore:
             # Deduplicate the semantic candidate across distinct webhook
             # deliveries for the same PR head/finding. This transaction-level
             # lookup closes the duplicate-delivery race without another ledger.
-            existing = db.execute("SELECT action_id FROM github_action_records WHERE repository=? AND pr_number=? AND head_sha=? AND finding_id=? AND action_type=? ORDER BY created_at LIMIT 1",
-                                  (repository, pr_number, head_sha, finding_id, action_type)).fetchone()
+            existing = db.execute("SELECT action_id FROM github_action_records WHERE repository=? COLLATE NOCASE AND pr_number=? AND head_sha=? AND finding_id=? AND (action_type=? OR ? = 'hunk_review') ORDER BY created_at LIMIT 1",
+                                  (repository, pr_number, head_sha, finding_id, action_type, action_type)).fetchone()
             if existing is not None:
                 db.execute("COMMIT")
                 return False, existing["action_id"]
@@ -491,16 +491,16 @@ class WebhookDeliveryStore:
 
     def finish_action(self, action_id: str, status: str, *, github_comment_id: Optional[int] = None,
                       commit_sha: Optional[str] = None, failure_code: Optional[str] = None,
-                      verification_status: Optional[str] = None) -> None:
+                      verification_status: Optional[str] = None, action_type: Optional[str] = None) -> None:
         allowed = {"published", "failed", "unknown", "skipped", "stale", "pending_required_verification", "denied", "AUTONOMOUS_COMMIT_DISABLED", "requires_reconciliation", "blocked"}
         if status not in allowed:
             raise ValueError("unsupported GitHub action status")
         safe_code = failure_code if re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", failure_code or "") else None
         with self._lock, self._connection() as db:
             db.execute("""UPDATE github_action_records SET publication_status=?,lifecycle_state=?,github_comment_id=?,commit_sha=?,
-                failure_code=?,next_retry_at=NULL,verification_status=COALESCE(?,verification_status),updated_at=? WHERE action_id=?""",
+                failure_code=?,next_retry_at=NULL,verification_status=COALESCE(?,verification_status),action_type=COALESCE(?,action_type),updated_at=? WHERE action_id=?""",
                 (status, _lifecycle_for(status), github_comment_id, commit_sha, safe_code,
-                 verification_status, time.time(), action_id))
+                 verification_status, action_type, time.time(), action_id))
 
     def update_action_details(self, action_id: str, *, candidate_id: Optional[str] = None,
                               verification_status: Optional[str] = None,
@@ -623,7 +623,7 @@ class WebhookDeliveryStore:
         if not isinstance(repository, str) or not isinstance(commit_sha, str):
             return False
         with self._lock, self._connection() as db:
-            rows = db.execute("SELECT commit_sha,policy_json FROM github_action_records WHERE repository=? AND action_type='autonomous_fix'",
+            rows = db.execute("SELECT commit_sha,policy_json FROM github_action_records WHERE repository=? COLLATE NOCASE AND action_type='autonomous_fix'",
                               (repository,)).fetchall()
         for row in rows:
             if row["commit_sha"] == commit_sha:
@@ -682,13 +682,14 @@ class GitHubWebhookProcessor:
         self._submission_lock = threading.RLock()
 
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
-            return
-        self.store.recover_after_restart()
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="github-pr-webhook-worker", daemon=True)
-        self._thread.start()
-        self._wake.set()
+        with self._submission_lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self.store.recover_after_restart()
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="github-pr-webhook-worker", daemon=True)
+            self._thread.start()
+            self._wake.set()
 
     def stop(self) -> None:
         self._stop.set()

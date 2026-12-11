@@ -134,8 +134,6 @@ def test_verification_service_does_not_call_llm_or_retriever(monkeypatch):
         raise AssertionError("verification must be offline and model-free")
 
     monkeypatch.setattr(orchestrator, "_get_llm", forbidden)
-    from rag import retrieve
-    monkeypatch.setattr(retrieve, "retrieve_evidence", forbidden)
     report = orchestrator.verify_fix_candidate(candidate())
     assert report.verification_status == "syntax_passed"
 

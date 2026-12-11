@@ -252,6 +252,7 @@ class TestGateStaging:
 
         put_resp = MagicMock()
         put_resp.status_code = put_status
+        put_resp.json.return_value = {"commit": {"sha": "a" * 40}}
         put_resp.text = ""
 
         return create_resp, get_resp, put_resp
@@ -262,7 +263,7 @@ class TestGateStaging:
             mock_req.post.return_value = cr
             mock_req.get.return_value = gr
             mock_req.put.return_value = pr
-            passed, reason, branch = routing.gate_staging(
+            passed, reason, branch, sha = routing.gate_staging(
                 pr_number=42,
                 patched_code="x = 1",
                 file_path="src/foo.py",
@@ -279,7 +280,7 @@ class TestGateStaging:
         cr.text = "Reference already exists"
         with patch("mcp_server.routing.requests") as mock_req:
             mock_req.post.return_value = cr
-            passed, reason, branch = routing.gate_staging(
+            passed, reason, branch, sha = routing.gate_staging(
                 pr_number=1,
                 patched_code="x = 1",
                 file_path="foo.py",
@@ -302,7 +303,7 @@ class TestGateCI:
         runs_resp = MagicMock()
         runs_resp.json.return_value = {
             "workflow_runs": [
-                {"id": 999, "status": "completed", "conclusion": "success"}
+                {"head_sha": "a" * 40, "event": "workflow_dispatch", "id": 999, "status": "completed", "conclusion": "success"}
             ]
         }
 
@@ -314,6 +315,7 @@ class TestGateCI:
                     mock_time.time.side_effect = [0, 0, 0]  # always within deadline
                     mock_time.sleep = MagicMock()
                     passed, reason = routing.gate_ci(
+                        candidate_sha="a" * 40,
                         candidate_branch="candidate-1-abc1234",
                         github_token="tok",
                         owner="o",
@@ -332,6 +334,7 @@ class TestGateCI:
             with patch("mcp_server.routing.requests") as mock_req:
                 mock_req.post.return_value = dispatch_resp
                 passed, reason = routing.gate_ci(
+                        candidate_sha="a" * 40,
                     candidate_branch="candidate-1-abc1234",
                     github_token="tok",
                     owner="o",
@@ -359,6 +362,7 @@ class TestGateCI:
                     mock_time.time.side_effect = [0, 999]
                     mock_time.sleep = MagicMock()
                     passed, reason = routing.gate_ci(
+                        candidate_sha="a" * 40,
                         candidate_branch="candidate-1-abc1234",
                         github_token="tok",
                         owner="o",
@@ -440,8 +444,9 @@ def _make_route_hunk_kwargs(**overrides):
         hunk_id="hunk-001",
         hunk_patch="+x = 1\n",
         file_path="src/foo.py",
-        original_code="x = 2",
+        original_code="x=1",
         patched_code="x = 1",
+        label="easy",
         pr_number=7,
         pr_branch="feature",
         original_head_sha="origsha",
@@ -461,20 +466,20 @@ class TestRouting:
     """Integration-level tests that mock every external call."""
 
     def test_hard_label_never_reaches_commit_path(self):
-        """A hard Groq label must result in a suggestion, never a commit."""
+        """A hard label must result in a suggestion, never a commit."""
         with patch.object(routing, "classify_with_groq", return_value="hard"):
             with patch.object(routing, "post_suggestion_comment", return_value=True) as mock_post:
                 with patch.object(routing, "gate_blast_radius") as mock_g1:
-                    result = routing.route_hunk(**_make_route_hunk_kwargs())
+                    result = routing.route_hunk(**_make_route_hunk_kwargs(label="hard"))
 
-        # Groq said hard → suggestion posted, gates never evaluated
+        # Hard finding → suggestion posted, gates never evaluated
         mock_post.assert_called_once()
         mock_g1.assert_not_called()
         assert result["final_action"] in ("suggestion_posted", "suggestion_failed")
-        assert result["groq_label"] == "hard"
+        assert result["label"] == "hard"
 
     def test_easy_label_that_fails_g3_is_downgraded_to_suggestion(self):
-        """An easy Groq label + G3 failure must downgrade to suggestion path."""
+        """An easy label + G3 failure must downgrade to suggestion path."""
         with patch.object(routing, "classify_with_groq", return_value="easy"):
             with patch.object(routing, "gate_blast_radius", return_value=(True, "ok")):
                 with patch.object(routing, "gate_protected_paths", return_value=(True, "ok")):
@@ -504,7 +509,7 @@ class TestRouting:
                         with patch.object(
                             routing,
                             "gate_staging",
-                            return_value=(True, "ok", "candidate-7-abc1234"),
+                            return_value=(True, "ok", "candidate-7-abc1234", "a" * 40),
                         ):
                             with patch.object(routing, "gate_ci", return_value=(True, "ok")):
                                 with patch.object(
@@ -532,7 +537,7 @@ class TestRouting:
                         with patch.object(
                             routing,
                             "gate_staging",
-                            return_value=(True, "ok", "candidate-7-xxxxxyz"),
+                            return_value=(True, "ok", "candidate-7-xxxxxyz", "a" * 40),
                         ):
                             with patch.object(
                                 routing, "gate_ci", return_value=(False, "G5: timeout")

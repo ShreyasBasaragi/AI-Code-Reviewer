@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError } from './api'
 import type { AccessibleRepository, AdminWebhookDelivery, GitHubAccountCheck, GitHubCredentialStatus, RepositoryPolicyResponse, WebhookAdminStatus } from './types'
 
-type CredentialKind = 'github_token' | 'github_actions_token' | 'github_candidate_staging_token' | 'github_autonomous_commit_token' | 'webhook_secret'
+type CredentialKind = 'webhook_secret'
 
 function errorMessage(error: unknown, fallback: string) {
   if (error instanceof ApiError && error.status === 401) {
@@ -15,12 +15,7 @@ export function GitHubIntegrationSettings() {
   const [credentials, setCredentials] = useState<GitHubCredentialStatus | null>(null)
   const [webhook, setWebhook] = useState<WebhookAdminStatus | null>(null)
   const [adminDeliveries, setAdminDeliveries] = useState<AdminWebhookDelivery[]>([])
-  const [token, setToken] = useState('')
-  const [actionToken, setActionToken] = useState('')
-  const [stagingToken, setStagingToken] = useState('')
-  const [commitToken, setCommitToken] = useState('')
   const [webhookSecret, setWebhookSecret] = useState('')
-  const [persist, setPersist] = useState(true)
   const [connection, setConnection] = useState<GitHubAccountCheck | null>(null)
   const [repositories, setRepositories] = useState<AccessibleRepository[]>([])
   const [selectedRepo, setSelectedRepo] = useState('')
@@ -35,7 +30,6 @@ export function GitHubIntegrationSettings() {
     const [credentialStatus, webhookStatus, deliveryStatus] = await Promise.allSettled([api.githubCredentialStatus(), api.githubWebhookStatus(), api.adminWebhookDeliveries()])
     if (credentialStatus.status === 'fulfilled') {
       setCredentials(credentialStatus.value)
-      setPersist(credentialStatus.value.persistent_storage_available)
     }
     if (webhookStatus.status === 'fulfilled') setWebhook(webhookStatus.value)
     if (deliveryStatus.status === 'fulfilled') setAdminDeliveries(deliveryStatus.value.deliveries)
@@ -52,7 +46,6 @@ export function GitHubIntegrationSettings() {
       if (!live) return
       if (credentialStatus.status === 'fulfilled') {
         setCredentials(credentialStatus.value)
-        setPersist(credentialStatus.value.persistent_storage_available)
       }
       if (webhookStatus.status === 'fulfilled') setWebhook(webhookStatus.value)
       if (deliveryStatus.status === 'fulfilled') setAdminDeliveries(deliveryStatus.value.deliveries)
@@ -72,20 +65,10 @@ export function GitHubIntegrationSettings() {
     finally { setBusy('') }
   }
 
-  async function retryAction(deliveryId: string, actionId: string) {
-    setBusy(`action-${actionId}`); setError(''); setMessage('')
-    try {
-      const result = await api.retryWebhookAction(deliveryId, actionId)
-      setMessage(result.status === 'published' ? 'The comment was already published and has been reconciled.' : 'Comment retry scheduled after remote state and current policy checks.')
-      setAdminDeliveries((await api.adminWebhookDeliveries()).deliveries)
-    } catch (e) { setError(errorMessage(e, 'Comment retry could not be scheduled.')) }
-    finally { setBusy('') }
-  }
-
   async function updateCredential(kind: CredentialKind, value: string, clear: (value: string) => void) {
     setBusy(kind); setError(''); setMessage(''); clear('')
     try {
-      const result = await api.setGitHubCredential(kind, value, persist)
+      const result = await api.setGitHubCredential(kind, value, false)
       setCredentials(result)
       setMessage(`${kind.replaceAll('_', ' ')} saved using ${result.storage.replaceAll('_', ' ')} storage.`)
       if (kind === 'webhook_secret') setWebhook(await api.githubWebhookStatus())
@@ -95,10 +78,6 @@ export function GitHubIntegrationSettings() {
 
   async function removeCredential(kind: CredentialKind) {
     setBusy(`remove-${kind}`); setError(''); setMessage('')
-    if (kind === 'github_token') setToken('')
-    if (kind === 'github_actions_token') setActionToken('')
-    if (kind === 'github_candidate_staging_token') setStagingToken('')
-    if (kind === 'github_autonomous_commit_token') setCommitToken('')
     if (kind === 'webhook_secret') setWebhookSecret('')
     try {
       setCredentials(await api.removeGitHubCredential(kind))
@@ -165,35 +144,21 @@ export function GitHubIntegrationSettings() {
     finally { setBusy('') }
   }
 
-  const requiredChecks = ['syntax', 'static', 'behavioral', 'ci'] as const
   const policyConfigured = repositories.find((repo) => repo.full_name === selectedRepo)?.policy_configured
   const selectedRepository = repositories.find((repo) => repo.full_name === selectedRepo)
 
   return <div className="github-admin-layout">
     <section className="panel github-admin-panel">
       <div className="panel-heading"><div><div className="panel-kicker">AUTHENTICATED GITHUB REST</div><h2>GitHub connection</h2></div></div>
-      <p className="github-help">Use a fine-grained personal access token. Read-only PR review needs repository Metadata read and Pull requests read; Contents read is used to retrieve source. Optional review comments require a separate token with Pull requests write. Avoid broad classic tokens.</p>
-      <label className="persist-choice"><input type="checkbox" checked={persist} disabled={!credentials?.persistent_storage_available} onChange={(e) => setPersist(e.target.checked)} /> Store entered credentials in macOS Keychain</label>
-      <small>{credentials?.persistent_storage_available ? 'Keychain persistence is available. Unchecked credentials remain in backend process memory only.' : 'Secure persistent credential storage is unavailable. You can explicitly use process-memory-only credentials; they clear on restart.'}</small>
-      <div className="github-credential-row"><label>GitHub Personal Access Token <span>{credentials?.github_token_configured === true ? 'Configured · hidden' : credentials?.github_token_configured === false ? 'Not configured' : 'Status unavailable'}</span><input type="password" autoComplete="new-password" value={token} onChange={(e) => setToken(e.target.value)} placeholder="Enter token to save or replace" /></label>
-        <button className="primary-button" type="button" disabled={!token || !!busy} onClick={() => void updateCredential('github_token', token, setToken)}>{busy === 'github_token' ? 'Saving…' : 'Save token'}</button>
-        <button className="secondary-button" type="button" disabled={!credentials?.github_token_configured || !!busy} onClick={() => void removeCredential('github_token')}>Remove</button></div>
-      <div className="github-credential-row"><label>Optional review-comment token <span>{credentials?.github_actions_token_configured === true ? 'Configured · hidden' : credentials?.github_actions_token_configured === false ? 'Not configured' : 'Status unavailable'}</span><input type="password" autoComplete="new-password" value={actionToken} onChange={(e) => setActionToken(e.target.value)} placeholder="Separate token with Pull requests write" /></label>
-        <button className="primary-button" type="button" disabled={!actionToken || !!busy} onClick={() => void updateCredential('github_actions_token', actionToken, setActionToken)}>{busy === 'github_actions_token' ? 'Saving…' : 'Save comment token'}</button>
-        <button className="secondary-button" type="button" disabled={!credentials?.github_actions_token_configured || !!busy} onClick={() => void removeCredential('github_actions_token')}>Remove</button></div>
-      <div className="github-credential-row"><label>Candidate-staging token <span>{credentials?.github_candidate_staging_token_configured === true ? 'Configured · hidden' : 'Not configured'}</span><input type="password" autoComplete="new-password" value={stagingToken} onChange={(e) => setStagingToken(e.target.value)} placeholder="Separate Contents write token for temporary candidates" /></label>
-        <button className="primary-button" type="button" disabled={!stagingToken || !!busy} onClick={() => void updateCredential('github_candidate_staging_token', stagingToken, setStagingToken)}>{busy === 'github_candidate_staging_token' ? 'Saving…' : 'Save staging token'}</button>
-        <button className="secondary-button" type="button" disabled={!credentials?.github_candidate_staging_token_configured || !!busy} onClick={() => void removeCredential('github_candidate_staging_token')}>Remove</button></div>
-      <div className="github-credential-row"><label>Final PR-branch token <span>{credentials?.github_autonomous_commit_token_configured === true ? 'Configured · hidden' : 'Not configured'}</span><input type="password" autoComplete="new-password" value={commitToken} onChange={(e) => setCommitToken(e.target.value)} placeholder="Separate Contents write token for final branch update" /></label>
-        <button className="primary-button" type="button" disabled={!commitToken || !!busy} onClick={() => void updateCredential('github_autonomous_commit_token', commitToken, setCommitToken)}>{busy === 'github_autonomous_commit_token' ? 'Saving…' : 'Save commit token'}</button>
-        <button className="secondary-button" type="button" disabled={!credentials?.github_autonomous_commit_token_configured || !!busy} onClick={() => void removeCredential('github_autonomous_commit_token')}>Remove</button></div>
+      <p className="github-help">Set <code>GITHUB_TOKEN</code> in the project .env file and restart CodeMentor. Comments require Pull requests write. Automatic fixes also require Contents and Actions write.</p>
+      <p role="status">Server GitHub token: {credentials?.github_token_configured === true ? 'Configured' : credentials?.github_token_configured === false ? 'Not configured' : 'Checking'}</p>
       <div className="settings-actions"><button className="secondary-button" type="button" disabled={!!busy} onClick={() => void testConnection()}>{busy === 'test' ? 'Testing…' : 'Test GitHub connection'}</button><button className="secondary-button" type="button" disabled={!!busy} onClick={() => void discoverRepositories()}>{busy === 'repositories' ? 'Discovering…' : 'Discover repositories'}</button></div>
       {connection && <div className="connectivity-results" role="status"><b>GitHub API · {connection.status}</b>{connection.account && <span>Signed in as @{connection.account.login} · account {connection.account.id} · scopes: {connection.account.scopes || 'fine-grained permissions'} · accepted permissions: {connection.account.accepted_permissions || 'not reported'}</span>}{connection.message && <span>{connection.message}</span>}</div>}
     </section>
 
     <section className="panel github-admin-panel">
       <div className="panel-heading"><div><div className="panel-kicker">REPOSITORY POLICY</div><h2>Repositories and permissions</h2></div></div>
-      <p className="github-help">Repository discovery contacts GitHub only when requested. Policies are validated and stored in the existing canonical policy file using atomic, locked updates. Invalid policies fail closed.</p>
+      <p className="github-help">Discover repositories using the server GitHub token. Select one to configure automation.</p>
       {repositories.length > 0 && <label>Select a discovered repository<select disabled={!!busy} value={selectedRepo} onChange={(e) => void selectRepository(e.target.value)}><option value="">Choose a repository…</option>{repositories.map((repo) => <option key={repo.id || repo.full_name} value={repo.full_name}>{repo.full_name}{repo.private ? ' · private' : ' · public'}</option>)}</select></label>}
       {selectedRepo && selectedRepository && <div className="repo-identity-note">Repository: <strong>{selectedRepo}</strong> · owner @{selectedRepository.owner} · {selectedRepository.private ? 'private' : 'public'} · GitHub permissions: pull {selectedRepository.permissions.pull ? 'yes' : 'no'}, push {selectedRepository.permissions.push ? 'yes' : 'no'}, admin {selectedRepository.permissions.admin ? 'yes' : 'no'} · policy {policyConfigured ? 'configured' : 'using defaults'}. Permissions come from authenticated GitHub discovery, never from browser policy values.</div>}
       {policy && <form className="settings-form" onSubmit={savePolicy}><fieldset disabled={!!busy} className="policy-fields">
@@ -202,16 +167,12 @@ export function GitHubIntegrationSettings() {
           <label className="consent-row"><input type="checkbox" checked={policy.policy.publish_review_comments} onChange={(e) => setPolicyValue('publish_review_comments', e.target.checked)} /> Publish AI review comments automatically (separate opt-in)</label>
           <label className="consent-row"><input type="checkbox" checked={policy.policy.enable_autonomous_fixes} onChange={(e) => setPolicyValue('enable_autonomous_fixes', e.target.checked)} /> Opt in to gated low-risk automatic fixes</label>
         </div>
-        {policy.policy.allow_source_sharing && <div className="processing-errors">With Groq selected, source from {selectedRepo} can be transmitted to an external provider.</div>}
-        {policy.policy.publish_review_comments && credentials?.github_actions_token_configured !== true && <div className="processing-errors">Comment publishing stays disabled until a separate GitHub write token is configured.</div>}
-        <label>Allowed low-risk categories<input value={policy.policy.allowed_low_risk_categories.join(', ')} onChange={(e) => setPolicyValue('allowed_low_risk_categories', e.target.value.split(',').map((x) => x.trim()).filter(Boolean))} placeholder="style, naming, formatting" /></label>
-        <div className="settings-grid"><label>Maximum changed lines<input type="number" min="1" max="3" value={policy.policy.max_changed_lines} onChange={(e) => setPolicyValue('max_changed_lines', Number(e.target.value))} /></label>
-          <label>Confidence threshold<input type="number" min="0.8" max="1" step="0.01" value={policy.policy.confidence_threshold} onChange={(e) => setPolicyValue('confidence_threshold', Number(e.target.value))} /></label></div>
-        <label>Permitted branches (comma-separated)<input value={policy.policy.permitted_branches.join(', ')} onChange={(e) => setPolicyValue('permitted_branches', e.target.value.split(',').map((x) => x.trim()).filter(Boolean))} /></label>
+        {policy.policy.allow_source_sharing && <div className="processing-errors">With global consent, webhook hunks and review comments from {selectedRepo} can be transmitted to an external provider.</div>}
+        {policy.policy.publish_review_comments && credentials?.github_token_configured !== true && <div className="processing-errors">Comment publishing stays disabled until a GitHub token is configured.</div>}
+        <label>Maximum changed lines<input type="number" min="1" max="3" value={policy.policy.max_changed_lines} onChange={(e) => setPolicyValue('max_changed_lines', Number(e.target.value))} /></label>
+        <label>Permitted PR source branches (comma-separated)<input value={policy.policy.permitted_branches.join(', ')} onChange={(e) => setPolicyValue('permitted_branches', e.target.value.split(',').map((x) => x.trim()).filter(Boolean))} /></label>
         <label>Protected paths (comma-separated)<input value={policy.policy.protected_paths.join(', ')} onChange={(e) => setPolicyValue('protected_paths', e.target.value.split(',').map((x) => x.trim()).filter(Boolean))} /></label>
-        <label>Required GitHub CI checks (comma-separated)<input value={policy.policy.required_github_checks.join(', ')} onChange={(e) => setPolicyValue('required_github_checks', e.target.value.split(',').map((x) => x.trim()).filter(Boolean))} /></label>
-        <div className="required-check-list"><strong>Required verification checks (mandatory)</strong>{requiredChecks.map((check) => <label key={check}><input type="checkbox" checked={policy.policy.required_checks.includes(check)} disabled /> {check}</label>)}</div>
-        <div className="github-hard-gate"><strong>Automatic fixes: runtime-gated and off by default</strong><span>Requires separate staging and final-write tokens, explicit server-side write switches, signed category-specific calibration, an attested isolated executor, required checks on the candidate SHA from the configured workflow, permitted branch policy, and a fresh PR head. Missing any gate routes the finding to manual review.</span></div>
+        <div className="github-hard-gate"><strong>Automatic fixes are off by default</strong><span>Enable both server write switches and select permitted branches. Each candidate must pass scope, path, lint, staging, CI and branch checks.</span></div>
         <div className="settings-actions"><button className="primary-button" type="submit" disabled={!!busy}>{busy === 'save-policy' ? 'Saving…' : 'Save repository policy'}</button>{policyConfigured && <button className="secondary-button" type="button" disabled={!!busy} onClick={() => void removePolicy()}>Remove policy</button>}</div>
       </fieldset></form>}
       {repositories.length === 0 && <p className="empty-note">Discover repositories after testing the GitHub connection.</p>}
@@ -239,11 +200,8 @@ export function GitHubIntegrationSettings() {
             {delivery.next_attempt_at && <span>Next attempt: {new Date(delivery.next_attempt_at * 1000).toLocaleString()}</span>}
             {canRetryDelivery && <button className="secondary-button" type="button" disabled={!!busy} onClick={() => void retryDelivery(delivery)}>{busy === `delivery-${delivery.delivery_id}` ? 'Scheduling…' : 'Schedule delivery retry'}</button>}
             {delivery.actions.map((action) => {
-              const canRetryAction = action.retry_available === true
               return <div key={action.action_id}>
                 <span>Comment {action.action_id}: {action.publication_status}{action.failure_code ? ` · ${action.failure_code}` : ''}</span>
-                {action.retry_after && action.publication_status === 'pending' && <span>Scheduled retry window: {new Date(action.retry_after * 1000).toLocaleString()}</span>}
-                {canRetryAction && <button className="secondary-button" type="button" disabled={!!busy} onClick={() => void retryAction(delivery.delivery_id, action.action_id)}>{busy === `action-${action.action_id}` ? 'Retrying…' : action.publication_status === 'pending' ? 'Retry comment now' : 'Verify remote state and retry'}</button>}
                 {['unknown', 'requires_reconciliation'].includes(action.publication_status) && <span>Reconcile remote state before any retry.</span>}
               </div>
             })}
@@ -251,7 +209,7 @@ export function GitHubIntegrationSettings() {
         })}
       </div>
       <p className="github-help">GitHub cannot deliver to a localhost-only server. For remote delivery, configure a reviewed HTTPS tunnel or deployed backend yourself; this application does not expose ports, create tunnels, or alter firewall settings. Required event: pull_request. A configured secret does not mean an endpoint is reachable; only an authenticated signed delivery proves receipt.</p>
-      <p className="github-help">For read-only PR review, grant repository Metadata read, Pull requests read, and Contents read. For optional review comments, use a separate least-privilege token with Pull requests write. Never place tokens in URLs or screenshots.</p>
+      <p className="github-help">For read-only PR review, grant repository Metadata read, Pull requests read, and Contents read. For optional review comments, grant Pull requests write. Never place tokens in URLs or screenshots.</p>
     </section>
     {(error || message) && <div className={error ? 'settings-error' : 'settings-message'} role={error ? 'alert' : 'status'}>{error || message}</div>}
   </div>

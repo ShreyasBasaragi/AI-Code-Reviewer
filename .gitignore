@@ -125,3 +125,14 @@ rag/data/raw/google_pyguide.md
 
 
 /Critique_RAG_v2_Summary_Report.pdf
+
+/critique_adapter.zip
+/logs/reviews.jsonl
+
+.critique/
+*.sqlite3*
+app/console/uploads/
+.taste-skill/
+/artifacts/
+/datasets/
+/logs/

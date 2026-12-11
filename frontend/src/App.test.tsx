@@ -115,7 +115,85 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('AI Code Reviewer workflow', () => {
+describe('CodeMentor workflow', () => {
+  it('previews changed files and queues the confirmed revision from the repository screen', async () => {
+    const head = 'a'.repeat(40)
+    const base = 'b'.repeat(40)
+    const submissions: unknown[] = []
+    const confirmation = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    installApiMock((url, init) => {
+      if (url.endsWith('/api/admin/session')) return jsonResponse({ authenticated: true })
+      if (url.endsWith('/api/admin/github/repositories')) return jsonResponse({ repositories: [{ full_name: 'acme/repo' }] })
+      if (url.includes('/acme/repo/pulls?')) return jsonResponse({ page: 1, has_next: false, items: [
+        { number: 9, title: 'Fix totals', state: 'open', author: 'sam', source: 'billing', target: 'main' },
+      ] })
+      if (url.endsWith('/9/preview')) return jsonResponse({ base, head, state: 'open', title: 'Fix totals',
+        files: [{ filename: 'billing.py', status: 'modified', additions: 1, deletions: 1 }] })
+      if (url.endsWith('/9/run')) {
+        submissions.push(JSON.parse(String(init?.body)))
+        return jsonResponse({ status: 'pending', duplicate: false }, 202)
+      }
+      if (url.includes('/deliveries?')) return jsonResponse({ deliveries: [
+        { delivery_id: 'job', repository: 'acme/repo', pr_number: 9, status: 'running', actions: [] },
+      ] })
+      return jsonResponse({ status: 'ready' })
+    })
+    const container = mount()
+    await click(button(container, 'Repositories'))
+    const input = container.querySelector('#pr-repository')!
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, 'acme/repo')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await click(button(container, 'List PRs'))
+    await click(button(container, 'Preview files'))
+    expect(container.textContent).toContain('billing.py')
+    await click(button(container, 'Review and fix'))
+    expect(submissions).toEqual([])
+    await click(button(container, 'Review and fix'))
+    expect(submissions).toEqual([{ head, base }])
+    expect(container.textContent).toContain('acme/repo #9 · running')
+    confirmation.mockRestore()
+  })
+
+  it('lists filtered PRs, pages through them and reviews only the chosen PR', async () => {
+    const reviews: string[] = []
+    const pages: string[] = []
+    installApiMock((url, init) => {
+      if (url.endsWith('/api/health')) return jsonResponse({ status: 'ready' })
+      if (url.includes('/repositories/acme/repo/pulls?')) {
+        const query = new URL(url).searchParams
+        pages.push(query.toString())
+        const page = Number(query.get('page'))
+        return jsonResponse({ page, has_next: page === 1, items: [{
+          number: page + 5, title: 'Parser change', state: 'open', draft: true,
+          source: 'patch', target: 'release/v2', author: 'sam',
+        }] })
+      }
+      if (url.endsWith('/api/github/pr-reviews')) {
+        reviews.push(JSON.parse(String(init?.body)).url)
+        return jsonResponse({ detail: 'github_timeout' }, 504)
+      }
+      throw new Error('Unexpected request')
+    })
+    const container = mount()
+    await click(button(container, 'GitHub pull request'))
+    for (const [id, value] of [['pr-repository', 'acme/repo'], ['pr-base', 'release/v2']]) {
+      const input = container.querySelector('#' + id)!
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value)
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+    }
+    await click(button(container, 'List PRs'))
+    expect(container.textContent).toContain('#6 Parser change')
+    await click(button(container, 'Next'))
+    expect(pages).toEqual(['state=open&page=1&base=release%2Fv2', 'state=open&page=2&base=release%2Fv2'])
+    expect(reviews).toEqual([])
+    await click(container.querySelector('[aria-label="Review PR #7"]')!)
+    expect(reviews).toEqual(['https://github.com/acme/repo/pull/7'])
+  })
+
   it('analyzes a canonical GitHub PR URL and renders grouped read-only results', async () => {
     const prResult = {
       repository: 'acme/repo', owner: 'acme', repository_name: 'repo', number: 7,
@@ -156,7 +234,7 @@ describe('AI Code Reviewer workflow', () => {
     expect(container.textContent).toContain('Provider/model: groq:openai/gpt-oss-20b')
     expect(container.textContent).toContain('valid new-side location')
     expect(container.textContent).toContain('Review generated · not published')
-    expect(container.textContent).toContain('Autonomous fixing and commit execution are disabled.')
+    expect(container.textContent).toContain('Automatic fixes require repository and server opt-in.')
     const submission = requests.find(([url]) => url.endsWith('/api/github/pr-reviews'))
     expect(submission?.[1]?.method).toBe('POST')
     expect(submission?.[1]?.body).toBe(JSON.stringify({ url: 'https://github.com/acme/repo/pull/7' }))
@@ -293,7 +371,7 @@ describe('AI Code Reviewer workflow', () => {
     await act(async () => { await Promise.resolve(); await Promise.resolve() })
     await click(container.querySelector('.admin-section-tabs button[role="tab"]:nth-child(2)')!)
     await act(async () => { await Promise.resolve(); await Promise.resolve() })
-    expect(container.textContent).toContain('GitHub Personal Access Token')
+    expect(container.textContent).toContain('Server GitHub token')
     expect(container.textContent).toContain('localhost only')
     expect(calls.some(([url]) => url.endsWith('/api/admin/github/test'))).toBe(false)
     expect(calls.some(([url]) => url.endsWith('/api/admin/github/repositories'))).toBe(false)
@@ -625,7 +703,7 @@ describe('AI Code Reviewer workflow', () => {
     expect(document.body.textContent).not.toContain('provider_settings_unauthorized')
   })
 
-  it('distinguishes published, skipped, blocked and unknown GitHub writes and offers reconciliation for ambiguity', async () => {
+  it('distinguishes published, skipped, blocked and unknown GitHub writes and identifies ambiguous outcomes', async () => {
     const actions = [
       { action_id: 'published-1', finding_id: 'finding-1', action_type: 'review_comment', publication_status: 'published', policy_decision: { action: 'review_comment', eligible: true, status: 'allowed', denial_reasons: [], required_checks: [], comment_kind: 'inline' }, github_comment_id: 123, commit_sha: null },
       { action_id: 'skipped-1', finding_id: 'finding-2', action_type: 'review_comment', publication_status: 'skipped', policy_decision: { action: 'review_comment', eligible: false, status: 'skipped', denial_reasons: [], required_checks: [] }, github_comment_id: null, commit_sha: null },
@@ -635,7 +713,6 @@ describe('AI Code Reviewer workflow', () => {
     installApiMock((url) => {
       if (url.endsWith('/api/health')) return jsonResponse({ status: 'ready' })
       if (url.endsWith('/api/github/webhook/deliveries/delivery-1/actions')) return jsonResponse({ delivery_id: 'delivery-1', status: 'completed', repository: 'acme/repo', pr_number: 7, actions })
-      if (url.endsWith('/api/github/webhook/deliveries/delivery-1/actions/unknown-1/reconcile')) return jsonResponse({ action_id: 'unknown-1', status: 'not_published', retry_safe: true })
       throw new Error(`Unexpected request ${url}`)
     })
     const container = mount()
@@ -654,16 +731,9 @@ describe('AI Code Reviewer workflow', () => {
     expect(container.textContent).toContain('Comment skipped')
     expect(container.textContent).toContain('Comment blocked by policy')
     expect(container.textContent).toContain('Comment outcome unknown · reconciliation required')
-    expect(container.textContent).toContain('Autonomous fixing and commit execution are disabled.')
+    expect(container.textContent).toContain('Automatic fixes require repository and server opt-in.')
     expect(document.body.textContent).not.toContain('status-token-never-persisted')
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
-      setter?.call(tokenInput, 'status-token-never-persisted')
-      tokenInput.dispatchEvent(new Event('input', { bubbles: true }))
-    })
-    await click(button(container, 'Reconcile comment status'))
-    expect(container.textContent).toContain('No matching comment was found')
-    expect(document.body.textContent).not.toContain('status-token-never-persisted')
+    expect(container.textContent).not.toContain('Reconcile comment status')
   })
 
   it('loads and saves Groq and Qwen provider choices independently without persisting secrets in the browser', async () => {

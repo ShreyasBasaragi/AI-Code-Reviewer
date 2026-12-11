@@ -1,10 +1,8 @@
 import os
-import sys
 import json
 import logging
 import uuid
 from pathlib import Path
-from typing import Optional
 
 from fastmcp import FastMCP
 
@@ -34,8 +32,8 @@ _FIX_CANDIDATE_CACHE_LIMIT = PROCESS_STATE.limit
 
 # Initialize FastMCP Server
 mcp = FastMCP(
-    name="Critique AI Code Reviewer",
-    instructions="Autonomous AI Code Review Server with RAG Knowledge Retrieval and Desktop Alerts"
+    name="CodeMentor",
+    instructions="Review code and verify proposed fixes"
 )
 
 @mcp.tool()
@@ -209,23 +207,9 @@ def _candidate_handle_error(candidate_id, action):
 
 @mcp.resource("critique://status")
 def get_system_status() -> str:
-    """Check Critique server status, active model, and RAG vector store breakdown."""
-    from rag.ingest_github import get_chromadb_source_breakdown
-    breakdown = get_chromadb_source_breakdown()
-
-    status_lines = [
-        "Critique Autonomous AI Code Reviewer Status:",
-        f"Active Model: Qwen 2.5 Coder 3B (LoRA Adapter)",
-        f"Desktop Notifier: Windows Native Toast (Active)",
-        "ChromaDB Indexed Collections:"
-    ]
-    if breakdown:
-        for src, count in breakdown.items():
-            status_lines.append(f"  - {src}: {count} records")
-    else:
-        status_lines.append("  (ChromaDB is empty or uninitialized)")
-
-    return "\n".join(status_lines)
+    """Report configured providers without loading weights."""
+    from llm.provider_factory import configured_provider_name
+    return f"Review: {configured_provider_name()} | Fix: {configured_provider_name('fix')}"
 
 
 @mcp.tool()
