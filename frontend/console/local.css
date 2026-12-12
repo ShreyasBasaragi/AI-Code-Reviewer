@@ -1,0 +1,203 @@
+.shell {
+  display: grid;
+  grid-template-columns: 236px minmax(0, 1fr);
+  min-height: 100dvh;
+  overflow-wrap: anywhere;
+}
+.shell aside {
+  background: var(--paper);
+  border-right: 1px solid var(--edge);
+  padding: 32px 17px 68px;
+  display: flex;
+  flex-direction: column;
+}
+.shell .brand,
+.shell aside > small {
+  margin-inline: 12px;
+}
+.shell nav {
+  display: grid;
+  gap: 5px;
+  margin: 42px 0;
+}
+.shell nav a {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 12px;
+  border: 0;
+  border-radius: 7px;
+}
+.shell nav a span {
+  margin-left: auto;
+  font-size: 12px;
+}
+.shell nav a[aria-current],
+.shell nav a:hover,
+.shell .row:hover,
+.selection {
+  background: var(--soft);
+  text-decoration: none;
+}
+.shell aside > small {
+  margin-top: auto;
+}
+.shell main {
+  min-width: 0;
+  width: min(1080px, 92%);
+  margin: 0 auto;
+  padding: 44px 0 84px;
+}
+.shell main:focus {
+  outline: 0;
+}
+.shell h1 {
+  margin: 12px 0 22px;
+}
+.shell .box,
+.selection {
+  padding: 22px;
+}
+.shell .box,
+.shell .list,
+.shell form,
+.shell .filters,
+.shell .search {
+  margin: 18px 0 26px;
+}
+.shell .search {
+  width: min(100%, 420px);
+}
+.shell .row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  text-align: left;
+  gap: 16px;
+  padding: 18px 22px;
+  min-height: 52px;
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--edge);
+  border-radius: 0;
+  color: var(--ink);
+  background: var(--paper);
+  font-size: 15px;
+}
+.shell .row:last-child {
+  border-bottom: 0;
+}
+.shell .row small {
+  margin-top: 4px;
+}
+.shell .list {
+  overflow: clip;
+}
+.shell .row:focus-visible {
+  outline-offset: -3px;
+}
+.shell button,
+.shell a {
+  transition:
+    background-color 0.14s,
+    border-color 0.14s,
+    transform 0.14s;
+}
+.shell button:active {
+  transform: translateY(1px);
+}
+.shell button.primary {
+  color: var(--paper);
+  background: var(--accent);
+  padding-inline: 18px;
+}
+.shell button.primary:hover {
+  filter: brightness(0.9);
+}
+.shell .toggle {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-height: 44px;
+  cursor: pointer;
+}
+.shell input[type='checkbox'] {
+  accent-color: var(--accent);
+  width: 18px;
+  height: 18px;
+  min-height: 18px;
+}
+.shell input[type='password'] {
+  margin: 8px 12px;
+}
+.shell .box details {
+  border-top: 1px solid var(--edge);
+  margin-top: 18px;
+  padding-top: 16px;
+}
+.shell [role='alert'] {
+  color: var(--red);
+}
+.statusbar {
+  position: fixed;
+  inset: auto 0 0;
+  background: var(--paper);
+  border-top: 1px solid var(--edge);
+  padding: 12px 24px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.toasts {
+  position: fixed;
+  right: 16px;
+  bottom: 60px;
+  max-width: min(440px, 92vw);
+  box-shadow: 0 8px 36px #0002;
+  max-height: 50vh;
+  overflow: auto;
+  border-radius: 9px;
+}
+.toasts .row {
+  border-left: 4px solid var(--accent);
+}
+@media (max-width: 850px) {
+  .shell {
+    display: block;
+  }
+  .shell aside {
+    padding: 14px;
+    border: 0;
+    border-bottom: 1px solid var(--edge);
+  }
+  .shell aside > small {
+    display: none;
+  }
+  .shell nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: 12px 0 0;
+  }
+  .shell nav a {
+    font-size: 13px;
+    padding: 8px;
+    min-height: 44px;
+  }
+  .shell main {
+    padding-top: 18px;
+  }
+  .shell .row {
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 15px;
+  }
+  .shell .box {
+    padding: 16px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .shell * {
+    transition: none !important;
+    transform: none !important;
+  }
+}

@@ -18,6 +18,20 @@ import type {
   AdminWebhookDelivery,
 } from './types'
 
+export type PullPage = {
+  items: Array<{
+    number: number
+    title: string
+    author: string | null
+    source: string
+    target: string
+    state: 'open' | 'closed' | 'merged'
+    draft: boolean
+  }>
+  page: number
+  has_next: boolean
+}
+
 const baseUrl = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '')
 
 export class ApiError extends Error {
@@ -30,7 +44,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response
   try {
     response = await fetch(`${baseUrl}${path}`, {
@@ -60,6 +74,26 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 function friendlyError(status: number, detail: string, path: string): string {
+  if (path.includes('/documents') || path.endsWith('/run') || path.endsWith('/preview')) {
+    const messages: Record<string, string> = {
+      duplicate_document: 'This content is already indexed under another name.',
+      unreadable_document: 'Use readable UTF-8 text, Markdown, DOCX or a text PDF up to 500,000 characters.',
+      document_too_large: 'Choose a document up to 5 MiB.',
+      pdf_reader_unavailable: 'PDF support requires pypdf on the server.',
+      github_token_not_configured: 'Save your token in GitHub Integration.',
+      stale_pr_revision: 'The PR changed. Refresh the preview before continuing.',
+      publication_disabled: 'Enable comment publication in GitHub Integration for this repository.',
+      requires_open_same_repository_pr: 'Choose an open, non-draft PR from this repository.',
+    }
+    if (messages[detail]) return messages[detail]
+  }
+  if (path.includes('/pulls?')) {
+    if (detail === 'github_token_not_configured') return 'Configure your token in GitHub Integration first.'
+    if (status === 404) return 'Check the repository name and GitHub token access.'
+    if (status === 401) return 'Sign in through GitHub Integration and check the configured token.'
+    if (status === 429) return 'GitHub rate limit reached. Try again later.'
+    return 'Could not load pull requests. Check repository access and retry.'
+  }
   if (path === '/api/admin/session' && status === 401) return 'Administrator credentials were not accepted.'
   if (path === '/api/admin/setup' && status === 401) return 'The one-time setup credential was not accepted.'
   if (path === '/api/admin/password-reset' && status === 401) return 'The one-time recovery credential was not accepted.'
@@ -111,15 +145,11 @@ export const api = {
     method: 'POST', body: JSON.stringify({ code, language: 'python' }),
   }),
   analyzeGitHubPR: (url: string) => request<GitHubPRReview>('/api/github/pr-reviews', {
-    method: 'POST', body: JSON.stringify({ url }),
+    method: 'POST', credentials: 'include', body: JSON.stringify({ url }),
   }),
   getWebhookActions: (deliveryId: string, statusToken: string) => request<GitHubWebhookActionStatus>(
     `/api/github/webhook/deliveries/${encodeURIComponent(deliveryId)}/actions`,
     { headers: { Authorization: `Bearer ${statusToken}` } },
-  ),
-  reconcileWebhookAction: (deliveryId: string, actionId: string, statusToken: string) => request<{ action_id: string; status: string; github_comment_id?: number | null; retry_safe?: boolean }>(
-    `/api/github/webhook/deliveries/${encodeURIComponent(deliveryId)}/actions/${encodeURIComponent(actionId)}/reconcile`,
-    { method: 'POST', headers: { Authorization: `Bearer ${statusToken}` } },
   ),
   getReview: (reviewId: string) => request<{ review_id: string; review: Review }>(`/api/reviews/${encodeURIComponent(reviewId)}`, { credentials: 'include' }),
   generateFix: (reviewId: string, findingId: string) => request<FixCandidate>(
@@ -142,17 +172,22 @@ export const api = {
   updateProviderSettings: (settings: Partial<ProviderSettings> & { groq_api_key?: string }) => request<ProviderSettings>('/api/admin/provider-settings', { method: 'PUT', credentials: 'include', body: JSON.stringify(settings) }),
   checkProviderConnectivity: () => request<ProviderConnectivity>('/api/admin/provider-connectivity', { method: 'POST', credentials: 'include', body: '{}' }),
   githubCredentialStatus: () => request<GitHubCredentialStatus>('/api/admin/github/status', { credentials: 'include' }),
-  setGitHubCredential: (credential_type: 'github_token' | 'github_actions_token' | 'github_candidate_staging_token' | 'github_autonomous_commit_token' | 'webhook_secret', value: string, persistent: boolean) => request<GitHubCredentialStatus & { updated: boolean; storage: string; credential_type: string }>('/api/admin/github/credentials', { method: 'PUT', credentials: 'include', body: JSON.stringify({ credential_type, value, persistent }) }),
-  removeGitHubCredential: (credential: 'github_token' | 'github_actions_token' | 'github_candidate_staging_token' | 'github_autonomous_commit_token' | 'webhook_secret') => request<GitHubCredentialStatus & { removed: boolean }>(`/api/admin/github/credentials/${credential}`, { method: 'DELETE', credentials: 'include' }),
+  setGitHubCredential: (credential_type: 'github_token' | 'webhook_secret', value: string, persistent: boolean) => request<GitHubCredentialStatus & { updated: boolean; storage: string; credential_type: string }>('/api/admin/github/credentials', { method: 'PUT', credentials: 'include', body: JSON.stringify({ credential_type, value, persistent }) }),
+  removeGitHubCredential: (credential: 'github_token' | 'webhook_secret') => request<GitHubCredentialStatus & { removed: boolean }>(`/api/admin/github/credentials/${credential}`, { method: 'DELETE', credentials: 'include' }),
   testGitHubConnection: () => request<GitHubAccountCheck>('/api/admin/github/test', { method: 'POST', credentials: 'include', body: '{}' }),
   listGitHubRepositories: () => request<{ repositories: AccessibleRepository[] }>('/api/admin/github/repositories', { credentials: 'include' }),
+  listPulls: (repository: string, base: string, state: string, page: number) => {
+    const path = repository.split('/').map(encodeURIComponent).join('/')
+    const query = new URLSearchParams({ state, page: String(page) })
+    if (base) query.set('base', base)
+    return request<PullPage>(`/api/admin/github/repositories/${path}/pulls?${query}`, { credentials: 'include' })
+  },
   getRepositoryPolicy: (identity: string) => { const [owner, repository] = identity.split('/'); return request<RepositoryPolicyResponse>(`/api/admin/github/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/policy`, { credentials: 'include' }) },
   updateRepositoryPolicy: (identity: string, policy: RepositoryPolicyResponse) => { const [owner, repository] = identity.split('/'); return request<RepositoryPolicyResponse>(`/api/admin/github/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/policy`, { method: 'PUT', credentials: 'include', body: JSON.stringify({ revision: policy.revision, ...policy.policy }) }) },
   deleteRepositoryPolicy: (identity: string, revision: string) => { const [owner, repository] = identity.split('/'); return request<{ removed: boolean }>(`/api/admin/github/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/policy?revision=${encodeURIComponent(revision)}`, { method: 'DELETE', credentials: 'include' }) },
   githubWebhookStatus: () => request<WebhookAdminStatus>('/api/admin/github/webhook', { credentials: 'include' }),
   adminWebhookDeliveries: () => request<{ deliveries: AdminWebhookDelivery[] }>('/api/admin/webhook/deliveries?limit=25', { credentials: 'include' }),
   retryWebhookDelivery: (deliveryId: string) => request<{ delivery_id: string; status: string; next_attempt_at: number | null; reason: string }>(`/api/admin/webhook/deliveries/${encodeURIComponent(deliveryId)}/retry`, { method: 'POST', credentials: 'include' }),
-  retryWebhookAction: (deliveryId: string, actionId: string) => request<{ action_id: string; status: string; next_attempt_at?: number; reason?: string }>(`/api/admin/webhook/deliveries/${encodeURIComponent(deliveryId)}/actions/${encodeURIComponent(actionId)}/retry`, { method: 'POST', credentials: 'include' }),
 }
 
 export function utf8ByteLength(value: string): number {

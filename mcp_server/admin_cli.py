@@ -33,7 +33,7 @@ def main() -> int:
         credential = store.issue_recovery()
         print("One-time password recovery credential (expires in 10 minutes):")
         print(credential)
-        print("Enter it only at the local AI Code Reviewer password-reset page.")
+        print("Enter it only at the local CodeMentor password-reset page.")
         return 0
     if args.command == "setup-password":
         if store.setup_complete():
@@ -63,7 +63,7 @@ def main() -> int:
     store.issue_bootstrap(credential)
     print("One-time administrator bootstrap credential (expires in 30 minutes):")
     print(credential)
-    print("Complete setup at the local AI Code Reviewer setup page.")
+    print("Complete setup at the local CodeMentor setup page.")
     return 0
 
 

@@ -1,0 +1,7 @@
+// Archived: NLP generation metrics data file, evaluation archived
+{
+  "rougeL_f1": 16.91,
+  "rouge1_f1": 22.91,
+  "rouge2_f1": 8.15,
+  "bleu4": 4.21
+}

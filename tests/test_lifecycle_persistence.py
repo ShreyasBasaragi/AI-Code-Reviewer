@@ -1,3 +1,4 @@
+import os
 import json
 import sqlite3
 
@@ -49,7 +50,8 @@ def test_review_candidate_and_approval_survive_store_restart(tmp_path):
     persisted_events = restarted.persistence_store.decisions(candidate.candidate_id)
     assert len(persisted_events) == 1
     assert persisted_events[0]["actor_identity"] == "administrator_session"
-    assert path.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
 
 
 def test_persisted_review_can_generate_fix_without_raw_provider_text(tmp_path):

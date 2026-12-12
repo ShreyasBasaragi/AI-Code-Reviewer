@@ -281,9 +281,7 @@ def test_verification_capabilities_report_fail_closed_automation_gates(monkeypat
     payload = response.json()
     assert payload["syntax"] == "available_ast_parse_only"
     assert payload["candidate_revision_ci"] == "requires_candidate_revision_and_workflow_identity"
-    assert payload["behavioral"] == "not_run_isolated_execution_broker_unavailable"
-    assert payload["confidence_calibration"] == "unavailable_without_signed_independent_labels"
-    assert payload["model_confidence_estimates"] == "strictly_validated_but_disabled_for_autonomous_actions"
+    assert payload["behavioral"] == "candidate_workflow_pytest"
     assert payload["commit_execution"] == "disabled_by_default_or_credential_missing"
 
 

@@ -13,19 +13,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
-import io
 from datetime import datetime, timezone
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Optional
 
 from review_schema import ReviewFinding, ReviewResponse
-from mcp_server.repository_context import (
-    RepositoryContextLimits,
-    RepositoryContextResult,
-    collect_repository_context,
-)
 from static_analysis import analyze_python, static_fingerprint_counts
 
 logger = logging.getLogger(__name__)
@@ -122,7 +115,7 @@ class GitHubRESTClient:
             url += "?" + urllib.parse.urlencode(query)
         headers = {
             "Accept": "application/vnd.github+json",
-            "User-Agent": "AI-Code-Reviewer-ReadOnly",
+            "User-Agent": "CodeMentor-ReadOnly",
             "X-GitHub-Api-Version": API_VERSION,
         }
         if self.token:
@@ -220,6 +213,36 @@ class GitHubRESTClient:
             raise GitHubPRException("github_repository_mismatch", 502,
                                     "GitHub returned a different repository than requested.")
         return payload
+
+    def list_pulls(self, owner: str, repository: str, *, base: str, state: str, page: int) -> dict[str, Any]:
+        query = {"state": state, "page": str(page), "per_page": "20", "sort": "updated", "direction": "desc"}
+        if base:
+            query["base"] = base
+        payload, headers = self._get(f"/repos/{owner}/{repository}/pulls", query)
+        invalid = GitHubPRException("github_invalid_response", 502, "Invalid pull request list.")
+        if not isinstance(payload, list):
+            raise invalid
+        items = []
+        for pull in payload:
+            if not isinstance(pull, dict) or type(pull.get("number")) is not int or pull["number"] < 1:
+                raise invalid
+            try:
+                title = pull["title"]
+                source = pull["head"]["ref"]
+                target = pull["base"]["ref"]
+                author = (pull.get("user") or {}).get("login")
+            except (KeyError, TypeError, AttributeError) as exc:
+                raise invalid from exc
+            if (not all(isinstance(value, str) for value in (title, source, target))
+                    or pull.get("state") not in ("open", "closed")):
+                raise invalid
+            items.append({
+                "number": pull["number"], "title": title, "source": source, "target": target,
+                "author": author if isinstance(author, str) else None,
+                "state": "merged" if pull.get("merged_at") else pull["state"],
+                "draft": pull.get("draft") is True,
+            })
+        return {"items": items, "page": page, "has_next": 'rel="next"' in headers.get("Link", "")}
 
     def get_pull(self, ref: PullRequestRef) -> dict[str, Any]:
         payload, _ = self._get(f"{self._repo_path(ref)}/pulls/{ref.number}")
@@ -355,207 +378,6 @@ class GitHubRESTClient:
                 "workflow_runs": exact_runs,
                 "statuses": [dict(item, sha=commit_sha) for item in status_payload["statuses"]
                              if isinstance(item, dict)]}
-
-    def get_behavioral_attestation(self, *, owner: str, repository: str,
-                                   source_workflow_id: str, source_workflow_run_id: int,
-                                   candidate_commit_sha: str, attestation_workflow_id: str) -> dict[str, Any]:
-        """Fetch the one signed artifact linked to an exact source workflow run."""
-        if (not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", owner or "")
-                or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", repository or "")
-                or not re.fullmatch(r"[0-9]{1,20}", source_workflow_id or "")
-                or not re.fullmatch(r"[0-9]{1,20}", attestation_workflow_id or "")
-                or isinstance(source_workflow_run_id, bool) or not isinstance(source_workflow_run_id, int)
-                or source_workflow_run_id <= 0
-                or not re.fullmatch(r"[0-9a-fA-F]{40,64}", candidate_commit_sha or "")):
-            raise GitHubPRException("github_behavioral_identity_invalid", 422,
-                                    "Behavioral verification identity is invalid.")
-        repo_path = f"/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repository, safe='')}"
-        runs_payload, _ = self._get(
-            f"{repo_path}/actions/workflows/{attestation_workflow_id}/runs",
-            {"event": "workflow_run", "per_page": "100"},
-        )
-        runs = runs_payload.get("workflow_runs") if isinstance(runs_payload, dict) else None
-        if not isinstance(runs, list) or len(runs) >= 100:
-            raise GitHubPRException("github_behavioral_runs_ambiguous", 502,
-                                    "Behavioral attestation runs are missing or ambiguous.")
-        expected_title = f"CodeMentor behavioral attestation source-run-{source_workflow_run_id}"
-        matching = [row for row in runs if isinstance(row, dict)
-                    and row.get("workflow_id") == int(attestation_workflow_id)
-                    and row.get("event") == "workflow_run"
-                    and row.get("display_title") == expected_title
-                    and row.get("status") == "completed"
-                    and row.get("conclusion") == "success"]
-        if len(matching) != 1:
-            raise GitHubPRException("github_behavioral_run_missing_or_ambiguous", 502,
-                                    "Behavioral attestation run is missing or ambiguous.")
-        run = matching[0]
-        run_id = run.get("id")
-        repository_metadata = self.get_repository(owner, repository)
-        if (isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0
-                or run.get("head_branch") != repository_metadata.get("default_branch")):
-            raise GitHubPRException("github_behavioral_run_identity_invalid", 502,
-                                    "Behavioral attestation run identity is invalid.")
-        artifacts_payload, _ = self._get(f"{repo_path}/actions/runs/{run_id}/artifacts", {"per_page": "100"})
-        artifacts = artifacts_payload.get("artifacts") if isinstance(artifacts_payload, dict) else None
-        if isinstance(artifacts, list) and len(artifacts) >= 100:
-            raise GitHubPRException("github_behavioral_artifact_ambiguous", 502,
-                                    "Behavioral evidence artifacts are ambiguous.")
-        artifact_name = f"codementor-behavioral-{source_workflow_run_id}"
-        matches = [row for row in artifacts if isinstance(row, dict)
-                   and row.get("name") == artifact_name and row.get("expired") is False] if isinstance(artifacts, list) else []
-        if len(matches) != 1:
-            raise GitHubPRException("github_behavioral_artifact_missing_or_ambiguous", 502,
-                                    "Behavioral evidence artifact is missing or ambiguous.")
-        artifact_id = matches[0].get("id")
-        if isinstance(artifact_id, bool) or not isinstance(artifact_id, int) or artifact_id <= 0:
-            raise GitHubPRException("github_behavioral_artifact_identity_invalid", 502,
-                                    "Behavioral evidence artifact identity is invalid.")
-        raw = self._download_artifact(f"{repo_path}/actions/artifacts/{artifact_id}/zip")
-        try:
-            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-                names = archive.namelist()
-                if names != ["attestation.json"]:
-                    raise ValueError("artifact_contents_invalid")
-                info = archive.getinfo("attestation.json")
-                if info.file_size > 64 * 1024:
-                    raise ValueError("artifact_oversized")
-                value = json.loads(archive.read(info).decode("utf-8"))
-        except (ValueError, OSError, zipfile.BadZipFile, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise GitHubPRException("github_behavioral_artifact_invalid", 502,
-                                    "Behavioral evidence artifact is invalid.") from exc
-        if not isinstance(value, dict):
-            raise GitHubPRException("github_behavioral_artifact_invalid", 502,
-                                    "Behavioral evidence artifact is invalid.")
-        # Bind the detached artifact to the unique signer run found above.
-        value["attestation_run_id"] = run_id
-        return value
-
-    def _download_artifact(self, path: str) -> bytes:
-        """Follow only GitHub's signed object-storage redirect, without auth."""
-        if not path.startswith("/") or ".." in path.split("/"):
-            raise GitHubPRException("invalid_api_path", 500, "The GitHub API request could not be constructed safely.")
-        headers = {"Accept": "application/vnd.github+json", "User-Agent": "AI-Code-Reviewer-ReadOnly",
-                   "X-GitHub-Api-Version": API_VERSION}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        try:
-            self.opener.open(urllib.request.Request(API_BASE + path, headers=headers), timeout=self.timeout)
-        except urllib.error.HTTPError as exc:
-            if exc.code not in {301, 302, 303, 307, 308}:
-                raise GitHubPRException("github_artifact_download_failed", 502,
-                                        "GitHub could not provide the behavioral evidence artifact.") from exc
-            location = exc.headers.get("Location") if exc.headers else None
-            exc.close()
-        except Exception as exc:
-            raise GitHubPRException("github_artifact_download_failed", 502,
-                                    "GitHub could not provide the behavioral evidence artifact.") from exc
-        else:
-            raise GitHubPRException("github_artifact_redirect_missing", 502,
-                                    "GitHub did not provide the expected artifact redirect.")
-        try:
-            parsed = urllib.parse.urlsplit(location or "")
-            host = (parsed.hostname or "").lower()
-            allowed = (host.endswith(".blob.core.windows.net") or host.endswith(".amazonaws.com"))
-            if (parsed.scheme != "https" or not allowed or parsed.username or parsed.password
-                    or parsed.fragment or parsed.port not in (None, 443)):
-                raise ValueError("artifact_redirect_host_invalid")
-            # Use a fresh request with no GitHub Authorization header and don't follow further redirects.
-            request = urllib.request.Request(location, headers={"User-Agent": "AI-Code-Reviewer-Artifact"})
-            with self.opener.open(request, timeout=self.timeout) as response:
-                raw = response.read(128 * 1024 + 1)
-                if len(raw) > 128 * 1024:
-                    raise ValueError("artifact_oversized")
-                return raw
-        except Exception as exc:
-            raise GitHubPRException("github_artifact_download_failed", 502,
-                                    "Behavioral evidence artifact could not be safely downloaded.") from exc
-
-    def list_directory(self, ref: PullRequestRef, path: str, commit_sha: str,
-                       *, max_entries: int = 100) -> tuple[list[dict[str, Any]], bool]:
-        """List a small tree without following symlinks or downloading files."""
-        parts = [] if not path else _safe_repository_path(path).split("/")
-        if len(parts) > 2 or (parts and parts[0].casefold() != "docs"):
-            raise GitHubPRException("context_path_not_allowlisted", 422, "Repository context directory is not allowlisted.")
-        commit, _ = self._get(f"{self._repo_path(ref)}/git/commits/{urllib.parse.quote(commit_sha, safe='')}")
-        tree_sha = commit.get("tree", {}).get("sha") if isinstance(commit, dict) and isinstance(commit.get("tree"), dict) else None
-        if not isinstance(tree_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40,64}", tree_sha):
-            raise GitHubPRException("github_invalid_context_tree", 502, "GitHub returned invalid repository tree metadata.")
-        for component in parts:
-            tree, _ = self._get(f"{self._repo_path(ref)}/git/trees/{urllib.parse.quote(tree_sha, safe='')}")
-            entries = tree.get("tree") if isinstance(tree, dict) else None
-            if not isinstance(entries, list):
-                raise GitHubPRException("github_invalid_context_tree", 502, "GitHub returned invalid repository tree data.")
-            match = next((item for item in entries if isinstance(item, dict)
-                          and item.get("path") == component and item.get("type") == "tree"
-                          and item.get("mode") == "040000"), None)
-            if match is None:
-                return [], False
-            tree_sha = match.get("sha")
-            if not isinstance(tree_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40,64}", tree_sha):
-                raise GitHubPRException("github_invalid_context_tree", 502, "GitHub returned invalid directory metadata.")
-        tree, _ = self._get(f"{self._repo_path(ref)}/git/trees/{urllib.parse.quote(tree_sha, safe='')}")
-        entries = tree.get("tree") if isinstance(tree, dict) else None
-        if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
-            raise GitHubPRException("github_invalid_context_tree", 502, "GitHub returned invalid repository tree data.")
-        safe_entries = []
-        for item in entries:
-            name = item.get("path")
-            mode = item.get("mode")
-            if not isinstance(name, str) or "/" in name:
-                continue
-            try:
-                if _safe_repository_path(name) != name:
-                    continue
-            except GitHubPRException:
-                continue
-            if mode == "040000" and item.get("type") == "tree":
-                kind = "dir"
-            elif mode in {"100644", "100755"} and item.get("type") == "blob":
-                kind = "file"
-            elif mode == "120000":
-                kind = "symlink"
-            else:
-                kind = "unsupported"
-            full_path = "/".join([*parts, name])
-            safe_entries.append({"path": full_path, "name": name, "type": kind,
-                                 "mode": mode, "size": item.get("size")})
-        safe_entries.sort(key=lambda item: item["path"])
-        return safe_entries[:max_entries], len(safe_entries) > max_entries
-
-    def get_context_text_file(self, ref: PullRequestRef, path: str, commit_sha: str,
-                              *, max_bytes: int) -> tuple[str, bool]:
-        """Read and byte-bound an allowlisted text file at a pinned commit."""
-        safe_path = _safe_repository_path(path)
-        if not (safe_path.casefold() in {
-            "readme.md", "contributing.md", "agents.md", "style_guide.md",
-            "styleguide.md", "code_style.md", "architecture.md", "pyproject.toml",
-            "setup.cfg", "tox.ini", ".flake8", "mypy.ini", ".editorconfig",
-        } or (safe_path.casefold().startswith("docs/") and safe_path.rsplit(".", 1)[-1].casefold() in {"md", "rst", "txt", "adoc"})):
-            raise GitHubPRException("context_path_not_allowlisted", 422, "Repository context file is not allowlisted.")
-        encoded_path = "/".join(urllib.parse.quote(part, safe="") for part in safe_path.split("/"))
-        payload, _ = self._get(
-            f"{self._repo_path(ref)}/contents/{encoded_path}", {"ref": commit_sha}
-        )
-        if not isinstance(payload, dict) or payload.get("type") != "file":
-            raise GitHubPRException("github_invalid_context_file", 502, "GitHub did not return a regular file at the requested revision.")
-        if payload.get("path") != safe_path:
-            raise GitHubPRException("github_invalid_context_file", 502, "GitHub returned a different repository context path.")
-        size = payload.get("size")
-        # Base64 content is returned in one response. Decline very large files
-        # rather than downloading them solely to truncate after receipt.
-        if isinstance(size, int) and size > min(self.max_response_bytes * 3 // 4, 2 * 1024 * 1024):
-            raise GitHubPRException("repository_context_file_too_large", 413, "Repository context file exceeds the safe fetch limit.")
-        content, encoding = payload.get("content"), payload.get("encoding")
-        if not isinstance(content, str) or encoding != "base64":
-            raise GitHubPRException("github_invalid_context_file", 502, "GitHub returned unsupported repository context content.")
-        try:
-            decoded = base64.b64decode(content, validate=True)
-            decoded.decode("utf-8")
-        except (ValueError, binascii.Error, UnicodeDecodeError) as exc:
-            raise GitHubPRException("github_invalid_context_file", 502, "Repository context is not valid UTF-8 text.") from exc
-        truncated = len(decoded) > max_bytes
-        text = decoded[:max_bytes].decode("utf-8", errors="ignore")
-        return text, truncated
 
     def get_files(self, ref: PullRequestRef, *, max_files: int,
                   max_pages: int = 20) -> tuple[list[dict[str, Any]], bool, int, Optional[str]]:
@@ -794,15 +616,12 @@ class PRAnalysisResult:
 class GitHubPRReviewService:
     def __init__(self, client: Optional[GitHubRESTClient] = None,
                  limits: Optional[PRLimits] = None,
-                 reviewer: Optional[Callable[[str, str], ReviewResponse]] = None,
-                 context_limits: Optional[RepositoryContextLimits] = None) -> None:
+                 reviewer: Optional[Callable[[str, str], ReviewResponse]] = None) -> None:
         self.client = client or GitHubRESTClient()
         self.limits = limits or PRLimits.from_environment()
         self.reviewer = reviewer
-        self.context_limits = context_limits or RepositoryContextLimits.from_environment()
 
     def analyze(self, pr_url: str, *, reviewer: Optional[Callable[[str, str], ReviewResponse]] = None,
-                context_reviewer: Optional[Callable[[str, str, tuple], ReviewResponse]] = None,
                 expected_owner: Optional[str] = None, expected_repository: Optional[str] = None,
                 expected_number: Optional[int] = None, expected_base_sha: Optional[str] = None,
                 expected_head_sha: Optional[str] = None) -> PRAnalysisResult:
@@ -825,9 +644,7 @@ class GitHubPRReviewService:
         head_repository = self._head_repository_ref(pull, ref)
         if expected_head_sha and pull.get("state") != "open":
             raise GitHubPRException("pull_request_not_open", 409, "The pull request is no longer open for review.")
-        context_ref = head_repository
         callback = reviewer or self.reviewer
-        context_result = collect_repository_context(self.client, context_ref, head_sha, self.context_limits)
         file_results: list[PRFileResult] = []
         eligible_review_count = 0
         aggregate_source_bytes = 0
@@ -846,7 +663,6 @@ class GitHubPRReviewService:
                 deletions=deletions,
                 review_status="skipped",
                 previous_filename=old_path,
-                repository_context=context_result.diagnostics(),
             )
             file_results.append(result)
             if not isinstance(path, str):
@@ -928,13 +744,7 @@ class GitHubPRReviewService:
                 result.error_code = "reviewer_unavailable"
                 continue
             try:
-                if context_reviewer is not None:
-                    supplemental = context_result.evidence_for(
-                        head_source, path, f"{metadata_owner}/{metadata_repo}", self.context_limits
-                    )
-                    response = context_reviewer(head_source, path, supplemental)
-                else:
-                    response = callback(head_source, path)
+                response = callback(head_source, path)
             except Exception as exc:
                 logger.warning("PR file review failed for %s (%s)", path, type(exc).__name__)
                 result.review_status = "failed"
@@ -1030,7 +840,6 @@ class GitHubPRReviewService:
             pagination_truncated=pagination_truncated,
             pagination_error=pagination_error,
             findings_by_severity=dict(severity), files=file_results,
-            repository_context=context_result.diagnostics(),
             head_repository=f"{head_repository.owner}/{head_repository.repository}",
             head_branch=(pull.get("head", {}).get("ref")
                          if isinstance(pull.get("head"), dict) and isinstance(pull.get("head", {}).get("ref"), str)

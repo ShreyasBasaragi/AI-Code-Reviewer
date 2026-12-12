@@ -1,5 +1,5 @@
 """
-mcp_server/routing.py -- Easy/Hard PR hunk routing pipeline for Critique.
+mcp_server/routing.py -- Easy/Hard PR hunk routing pipeline for CodeMentor.
 
 Each reviewed PR hunk is classified as "easy" or "hard" and routed accordingly:
   - EASY findings run through 6 autocommit safety gates.  If all pass, the patch
@@ -11,7 +11,6 @@ Each reviewed PR hunk is classified as "easy" or "hard" and routed accordingly:
 
 Environment variables required
 -------------------------------
-  GROQ_API_KEY                   Groq API key (classification only)
   GITHUB_TOKEN                   GitHub PAT with repo write scope
   GITHUB_CANDIDATE_WORKFLOW_NAME GitHub Actions workflow filename for candidate CI
                                    e.g. "candidate-verification.yml"
@@ -21,8 +20,9 @@ Environment variables required
 
 from __future__ import annotations
 
-import ast
 import hashlib
+from urllib.parse import quote
+from uuid import uuid4
 import json
 import logging
 import os
@@ -34,8 +34,9 @@ from typing import Optional
 
 import requests
 from groq import Groq
+from mcp_server.review_rules import classify
 
-from mcp_server import hmac_attest
+from mcp_server import console_log, hmac_attest
 
 logger = logging.getLogger("critique.routing")
 
@@ -74,7 +75,7 @@ def parse_model_output(raw: str) -> tuple[str, str]:
         )
         return (raw.strip(), "")
 
-    code_block = match.group(1).strip()
+    code_block = match.group(1).removesuffix("\n").removesuffix("\r")
     # Everything before the opening ``` is the review comment
     comment_part = raw[: match.start()].strip()
     if not comment_part:
@@ -117,7 +118,7 @@ def classify_with_groq(hunk_text: str, model_comment: str) -> str:
     try:
         client = Groq(api_key=api_key)
         response = client.chat.completions.create(
-            model=os.getenv("GROQ_MODEL", "llama3-8b-8192"),
+            model=os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
             messages=[
                 {
                     "role": "system",
@@ -126,19 +127,19 @@ def classify_with_groq(hunk_text: str, model_comment: str) -> str:
                 {"role": "user", "content": prompt},
             ],
             temperature=0,
-            max_tokens=5,
+            max_completion_tokens=5,
         )
         raw = response.choices[0].message.content or ""
         label = raw.strip().lower()
         if label == "easy":
             return "easy"
         logger.info(
-            "routing.classify_with_groq: non-easy response %r -> hard", raw.strip()
+            "routing.classify_with_groq: non-easy response -> hard"
         )
         return "hard"
     except Exception as exc:  # noqa: BLE001
         logger.error(
-            "routing.classify_with_groq: Groq API error: %s; defaulting to hard", exc
+            "routing.classify_with_groq: Groq API error: %s; defaulting to hard", type(exc).__name__
         )
         return "hard"
 
@@ -379,20 +380,20 @@ def gate_staging(
     owner: str,
     repo: str,
     base_sha: str,
-) -> tuple[bool, str, str]:
+) -> tuple[bool, str, str, str]:
     """G4 – Staging gate.
 
     Creates a branch named ``candidate-<pr_number>-<short_hash>``, commits the
     patched file there via the GitHub Contents API, and pushes.  Never commits
     to the developer's PR branch.
 
-    Returns ``(passed, reason, candidate_branch_name)``.
+    Returns ``(passed, reason, candidate_branch_name, candidate_sha)``.
     If the branch name is empty the caller must not attempt cleanup.
     """
     import base64
 
     short_hash = hashlib.sha1(
-        f"{pr_number}-{file_path}-{patched_code}".encode()
+        uuid4().bytes
     ).hexdigest()[:7]
     candidate_branch = f"candidate-{pr_number}-{short_hash}"
 
@@ -415,15 +416,15 @@ def gate_staging(
                 False,
                 f"G4 staging: failed to create branch {candidate_branch!r}: "
                 f"HTTP {resp.status_code} {resp.text[:200]}",
-                "",
+                "", "",
             )
     except requests.RequestException as exc:
-        return (False, f"G4 staging: network error creating branch: {exc}", "")
+        return (False, f"G4 staging: network error creating branch: {type(exc).__name__}", "", "")
 
     # 2. Get current file SHA on the new branch (needed for update)
     try:
         get_resp = requests.get(
-            f"{api_base}/contents/{file_path}",
+            f"{api_base}/contents/{quote(file_path, safe='/')}",
             headers=headers,
             params={"ref": candidate_branch},
             timeout=30,
@@ -431,6 +432,9 @@ def gate_staging(
         file_sha = get_resp.json().get("sha", "") if get_resp.status_code == 200 else ""
     except requests.RequestException:
         file_sha = ""
+
+    if not file_sha:
+        return False, "G4 staging: missing file SHA", candidate_branch, ""
 
     # 3. Commit patched content with HMAC attestation in the commit message
     hmac_token = hmac_attest.sign_patch(pr_number, file_path, candidate_branch, patched_code)
@@ -440,7 +444,7 @@ def gate_staging(
     encoded_content = base64.b64encode(patched_code.encode()).decode()
     try:
         put_resp = requests.put(
-            f"{api_base}/contents/{file_path}",
+            f"{api_base}/contents/{quote(file_path, safe='/')}",
             headers=headers,
             json={
                 "message": commit_message,
@@ -455,12 +459,19 @@ def gate_staging(
                 False,
                 f"G4 staging: failed to commit to {candidate_branch!r}: "
                 f"HTTP {put_resp.status_code} {put_resp.text[:200]}",
-                candidate_branch,
+                candidate_branch, "",
             )
     except requests.RequestException as exc:
-        return (False, f"G4 staging: network error committing file: {exc}", candidate_branch)
+        return (False, f"G4 staging: network error committing file: {type(exc).__name__}", candidate_branch, "")
 
-    return (True, f"G4 staging: pushed patch to branch {candidate_branch!r}", candidate_branch)
+    try:
+        sha = put_resp.json()["commit"]["sha"]
+        console_log.capture_response(put_resp, "commit")
+    except (ValueError, KeyError, TypeError):
+        sha = None
+    if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
+        return False, "G4 staging: invalid commit SHA", candidate_branch, ""
+    return True, "G4 staging: committed candidate", candidate_branch, sha
 
 
 def gate_ci(
@@ -468,6 +479,7 @@ def gate_ci(
     github_token: str,
     owner: str,
     repo: str,
+    candidate_sha: str,
     timeout_seconds: int = 300,
 ) -> tuple[bool, str]:
     """G5 – CI gate.
@@ -488,7 +500,7 @@ def gate_ci(
         dispatch_resp = requests.post(
             f"{api_base}/actions/workflows/{workflow_name}/dispatches",
             headers=headers,
-            json={"ref": candidate_branch},
+            json={"ref": candidate_branch, "inputs": {"candidate_sha": candidate_sha}},
             timeout=30,
         )
         if dispatch_resp.status_code not in (200, 204):
@@ -498,7 +510,7 @@ def gate_ci(
                 f"HTTP {dispatch_resp.status_code} {dispatch_resp.text[:200]}",
             )
     except requests.RequestException as exc:
-        return (False, f"G5 CI: network error dispatching workflow: {exc}")
+        return (False, f"G5 CI: network error dispatching workflow: {type(exc).__name__}")
 
     # Poll for completion
     deadline = time.time() + timeout_seconds
@@ -515,11 +527,12 @@ def gate_ci(
             )
             runs = runs_resp.json().get("workflow_runs", [])
         except requests.RequestException as exc:
-            logger.warning("G5 CI: error polling runs: %s", exc)
+            logger.warning("G5 CI: error polling runs: %s", type(exc).__name__)
             runs = []
 
         if runs:
-            latest = runs[0]
+            latest = next((run for run in runs if run.get("head_sha") == candidate_sha
+                           and run.get("event") == "workflow_dispatch"), {})
             status = latest.get("status")
             conclusion = latest.get("conclusion")
             if status == "completed":
@@ -546,6 +559,7 @@ def gate_atomic_push(
     pr_number: int = 0,
     file_path: str = "",
     patched_code: str = "",
+    expected_candidate_sha: str = "",
 ) -> tuple[bool, str]:
     """G6 – Atomic push gate.
 
@@ -570,13 +584,13 @@ def gate_atomic_push(
     # 1. Verify PR branch has not moved
     try:
         ref_resp = requests.get(
-            f"{api_base}/git/ref/heads/{pr_branch}",
+            f"{api_base}/git/ref/heads/{quote(pr_branch, safe='/')}",
             headers=headers,
             timeout=30,
         )
         current_sha = ref_resp.json().get("object", {}).get("sha", "")
     except requests.RequestException as exc:
-        return (False, f"G6 atomic-push: error reading PR branch HEAD: {exc}")
+        return (False, f"G6 atomic-push: error reading PR branch HEAD: {type(exc).__name__}")
 
     if current_sha != original_head_sha:
         return (
@@ -594,8 +608,10 @@ def gate_atomic_push(
         )
         candidate_sha = cand_resp.json().get("object", {}).get("sha", "")
     except requests.RequestException as exc:
-        return (False, f"G6 atomic-push: error reading candidate branch HEAD: {exc}")
+        return (False, f"G6 atomic-push: error reading candidate branch HEAD: {type(exc).__name__}")
 
+    if expected_candidate_sha and candidate_sha != expected_candidate_sha:
+        return False, "G6 atomic-push: candidate changed after verification"
     if not candidate_sha:
         return (False, "G6 atomic-push: could not resolve candidate branch HEAD SHA")
 
@@ -611,7 +627,7 @@ def gate_atomic_push(
         commit_message = commit_resp.json().get("message", "")
         hmac_token = hmac_attest.extract_token_from_commit_message(commit_message)
     except requests.RequestException as exc:
-        logger.warning("G6 atomic-push: could not fetch commit message for HMAC check: %s", exc)
+        logger.warning("G6 atomic-push: could not fetch commit message for HMAC check: %s", type(exc).__name__)
 
     # patched_code and file_path must be passed through; they are injected by
     # route_hunk so we reference them from closure via the caller's locals.
@@ -631,7 +647,7 @@ def gate_atomic_push(
     # 4. Fast-forward PR branch to candidate SHA (non-force PATCH)
     try:
         patch_resp = requests.patch(
-            f"{api_base}/git/refs/heads/{pr_branch}",
+            f"{api_base}/git/refs/heads/{quote(pr_branch, safe='/')}",
             headers=headers,
             json={"sha": candidate_sha, "force": False},
             timeout=30,
@@ -643,7 +659,7 @@ def gate_atomic_push(
                 f"HTTP {patch_resp.status_code} {patch_resp.text[:200]}",
             )
     except requests.RequestException as exc:
-        return (False, f"G6 atomic-push: network error updating PR branch: {exc}")
+        return (False, f"G6 atomic-push: network error updating PR branch: {type(exc).__name__}")
 
     return (
         True,
@@ -683,7 +699,7 @@ def cleanup_candidate_branch(
                 "routing.cleanup: could not delete %r: HTTP %s", branch, resp.status_code
             )
     except requests.RequestException as exc:
-        logger.error("routing.cleanup: error deleting branch %r: %s", branch, exc)
+        logger.error("routing.cleanup: error deleting branch %r: %s", branch, type(exc).__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -700,7 +716,7 @@ def post_suggestion_comment(
     line_start: int,
     line_end: int,
     review_comment: str,
-    proposed_code: str,
+    proposed_code: str | None,
     github_token: str,
 ) -> bool:
     """Post a PR review comment with a GitHub suggestion block.
@@ -715,8 +731,9 @@ def post_suggestion_comment(
 
     Returns True if the comment was successfully posted.
     """
-    if proposed_code:
-        body = f"{review_comment}\n\n```suggestion\n{proposed_code}\n```"
+    if proposed_code is not None:
+        replacement = proposed_code + "\n" if proposed_code else ""
+        body = f"{review_comment}\n\n```suggestion\n{replacement}```"
     else:
         body = review_comment
 
@@ -745,18 +762,17 @@ def post_suggestion_comment(
             timeout=30,
         )
         if resp.status_code in (200, 201):
-            logger.info(
-                "routing.suggestion: posted comment on %s:%d-%d", file_path, line_start, line_end
-            )
+            console_log.capture_response(resp, "comment")
+            logger.info("routing.suggestion: posted comment on lines %d-%d", line_start, line_end)
             return True
         logger.error(
             "routing.suggestion: failed to post comment: HTTP %s %s",
             resp.status_code,
-            resp.text[:200],
+            "[response omitted]",
         )
         return False
     except requests.RequestException as exc:
-        logger.error("routing.suggestion: network error posting comment: %s", exc)
+        logger.error("routing.suggestion: network error posting comment: %s", type(exc).__name__)
         return False
 
 
@@ -782,43 +798,50 @@ def route_hunk(
     line_end: int,
     github_token: Optional[str] = None,
     ci_timeout_seconds: int = 300,
+    model_comment: str = "",
+    suggestion: Optional[str] = None,
+    suggestion_block: bool = True,
+    allow_commit: bool = True,
+    label: str = "hard",
+    repair_source: str | None = None,
+    max_changed_lines: int = 3,
+    required_checks: tuple[str, ...] = (),
 ) -> dict:
     """Route a single PR hunk through the Easy/Hard pipeline.
 
     Returns a JSON-serialisable log dict containing:
-      hunk_id, model_comment, proposed_code, groq_label,
+      hunk_id, model_comment, proposed_code, label,
       gate_results, final_action.
 
     Each call also emits a single JSON log line via the critique.routing logger.
     """
     github_token = github_token or os.getenv("GITHUB_TOKEN", "")
 
-    # --- 1. Local model output (caller is expected to have run the model and
-    #        supply hunk_patch as the raw model output via patched_code and
-    #        a review comment; we just parse here if raw_model_output is given)
-    # For this pipeline entry point we receive already-parsed values.
-    # (The orchestrator calls parse_model_output before calling route_hunk.)
+    if suggestion is None:
+        suggestion = patched_code
 
     log: dict = {
         "hunk_id": hunk_id,
         "file_path": file_path,
-        "model_comment": "",
+        "model_comment": model_comment,
         "proposed_code": "",
-        "groq_label": "",
+        "label": "hard",
         "gate_results": {},
         "final_action": "",
     }
 
-    # --- 2. Run model and parse output
-    # (Caller passes patched_code = proposed fix; original_code = before)
-    # We just log what we received.
-    log["proposed_code"] = patched_code[:500]  # truncate for log
-
-    # --- 2. Groq classification
-    groq_label = classify_with_groq(hunk_patch, "")
-    log["groq_label"] = groq_label
-
-    if groq_label == "hard":
+    log["proposed_code"] = suggestion
+    if repair_source:
+        log["repair_source"] = repair_source
+    if suggestion == "" and patched_code != original_code:
+        log["repair_operation"] = "delete_line"
+    if label == "easy" and file_path.endswith((".py", ".pyi")):
+        log["label"], log["classification_reason"] = classify(original_code, patched_code)
+    label = log["label"]
+    console_log.stage("applying")
+    if label == "easy" and not allow_commit:
+        log["gate_note"] = "Autocommit disabled or ineligible for this change."
+    if label == "hard" or not allow_commit:
         # Hard path: post suggestion comment, no commit
         success = post_suggestion_comment(
             owner=owner,
@@ -829,7 +852,7 @@ def route_hunk(
             line_start=line_start,
             line_end=line_end,
             review_comment=log.get("model_comment", ""),
-            proposed_code=patched_code,
+            proposed_code=suggestion if suggestion_block else None,
             github_token=github_token,
         )
         log["final_action"] = "suggestion_posted" if success else "suggestion_failed"
@@ -841,29 +864,34 @@ def route_hunk(
 
     # G1
     g1_pass, g1_reason = gate_blast_radius(hunk_patch, file_path)
+    from difflib import SequenceMatcher
+    changes = SequenceMatcher(None, original_code.splitlines(), patched_code.splitlines(), autojunk=False)
+    changed = sum(i2 - i1 + j2 - j1 for op, i1, i2, j1, j2 in changes.get_opcodes() if op != "equal")
+    if changed > min(3, max_changed_lines):
+        g1_pass, g1_reason = False, "Proposed fix exceeds the changed-line limit"
     gates["G1"] = {"passed": g1_pass, "reason": g1_reason}
     if not g1_pass:
         return _downgrade(log, gates, "G1", g1_reason, owner, repo, pr_number, commit_id,
-                          file_path, line_start, line_end, patched_code, github_token)
+                          file_path, line_start, line_end, suggestion, github_token)
 
     # G2
     g2_pass, g2_reason = gate_protected_paths(file_path)
     gates["G2"] = {"passed": g2_pass, "reason": g2_reason}
     if not g2_pass:
         return _downgrade(log, gates, "G2", g2_reason, owner, repo, pr_number, commit_id,
-                          file_path, line_start, line_end, patched_code, github_token)
+                          file_path, line_start, line_end, suggestion, github_token)
 
     # G3
     g3_pass, g3_reason = gate_linter(original_code, patched_code, file_path)
     gates["G3"] = {"passed": g3_pass, "reason": g3_reason}
     if not g3_pass:
         return _downgrade(log, gates, "G3", g3_reason, owner, repo, pr_number, commit_id,
-                          file_path, line_start, line_end, patched_code, github_token)
+                          file_path, line_start, line_end, suggestion, github_token)
 
     # G4 + G5 + G6 — staging, CI, atomic push; always cleanup candidate branch
     candidate_branch = ""
     try:
-        g4_pass, g4_reason, candidate_branch = gate_staging(
+        g4_pass, g4_reason, candidate_branch, candidate_sha = gate_staging(
             pr_number=pr_number,
             patched_code=patched_code,
             file_path=file_path,
@@ -875,25 +903,42 @@ def route_hunk(
         gates["G4"] = {"passed": g4_pass, "reason": g4_reason}
         if not g4_pass:
             return _downgrade(log, gates, "G4", g4_reason, owner, repo, pr_number, commit_id,
-                              file_path, line_start, line_end, patched_code, github_token)
+                              file_path, line_start, line_end, suggestion, github_token)
 
         g5_pass, g5_reason = gate_ci(
             candidate_branch=candidate_branch,
             github_token=github_token,
             owner=owner,
             repo=repo,
+            candidate_sha=candidate_sha,
             timeout_seconds=ci_timeout_seconds,
         )
+        if g5_pass and required_checks:
+            from mcp_server.github_ci import evaluate_required_checks
+            from mcp_server.github_pr import GitHubPRException, GitHubRESTClient, PullRequestRef
+
+            try:
+                evidence = GitHubRESTClient(token=github_token).get_ci_evidence(
+                    PullRequestRef(owner, repo, pr_number), candidate_sha)
+                report = evaluate_required_checks(
+                    candidate_sha=candidate_sha, required=required_checks,
+                    check_runs=evidence["check_runs"], statuses=evidence["statuses"],
+                    response_sha=evidence["head_sha"])
+                g5_pass = report.status == "passed"
+                g5_reason = f"Required checks: {report.status}"
+            except GitHubPRException as exc:
+                g5_pass, g5_reason = False, exc.code
         gates["G5"] = {"passed": g5_pass, "reason": g5_reason}
         if not g5_pass:
             return _downgrade(log, gates, "G5", g5_reason, owner, repo, pr_number, commit_id,
-                              file_path, line_start, line_end, patched_code, github_token)
+                              file_path, line_start, line_end, suggestion, github_token)
 
         g6_pass, g6_reason = gate_atomic_push(
             owner=owner,
             repo=repo,
             pr_branch=pr_branch,
             candidate_branch=candidate_branch,
+            expected_candidate_sha=candidate_sha,
             original_head_sha=original_head_sha,
             github_token=github_token,
             pr_number=pr_number,
@@ -903,9 +948,10 @@ def route_hunk(
         gates["G6"] = {"passed": g6_pass, "reason": g6_reason}
         if not g6_pass:
             return _downgrade(log, gates, "G6", g6_reason, owner, repo, pr_number, commit_id,
-                              file_path, line_start, line_end, patched_code, github_token)
+                              file_path, line_start, line_end, suggestion, github_token)
 
         log["gate_results"] = gates
+        log["commit_sha"] = candidate_sha
         log["final_action"] = "committed"
         _emit_log(log)
         return log
@@ -935,12 +981,7 @@ def _downgrade(
     github_token: str,
 ) -> dict:
     """Downgrade an easy finding to the hard (suggestion) path and log it."""
-    logger.info(
-        "routing.downgrade: hunk %s downgraded at %s: %s",
-        log.get("hunk_id"),
-        failed_gate,
-        reason,
-    )
+    logger.info("routing.downgrade: downgraded at %s", failed_gate)
     log["gate_results"] = gates
     log["downgrade_reason"] = f"{failed_gate}: {reason}"
 
@@ -963,7 +1004,4 @@ def _downgrade(
 
 def _emit_log(log: dict) -> None:
     """Emit one JSON log line via the critique.routing logger."""
-    try:
-        logger.info(json.dumps(log, default=str))
-    except (TypeError, ValueError):
-        logger.info(str(log))
+    console_log.emit(logger, log)

@@ -6,7 +6,7 @@ from review_schema import ReviewFinding
 
 class BaseLLM(ABC):
     """
-    Provider-independent interface for Critique's LLM.
+    Provider-independent interface for CodeMentor's LLM.
 
     The RAG layer supplies:
         code: source code / PR diff

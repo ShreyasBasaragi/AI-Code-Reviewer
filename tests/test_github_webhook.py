@@ -31,19 +31,6 @@ STATUS_TOKEN = "offline-status-token"
 _ACTIVE_PROCESSORS = []
 
 
-class OfflineKeychain:
-    def __init__(self):
-        self.values = {}
-
-    def get(self, name):
-        return self.values.get(name)
-
-    def set(self, name, value):
-        self.values[name] = value
-
-    def delete(self, name):
-        self.values.pop(name, None)
-
 
 class TestAdminAuth:
     def valid_session(self, token):
@@ -126,7 +113,7 @@ def make_test_client(tmp_path, monkeypatch, *, lifecycle=None, max_body="1048576
     _ACTIVE_PROCESSORS.append(processor)
     client = TestClient(create_app(review_lifecycle, webhook_processor=processor,
                                    admin_auth=TestAdminAuth(),
-                                   credentials=CredentialStore(keychain=OfflineKeychain())))
+                                   credentials=CredentialStore()))
     client.cookies.set("acr_admin_session", "test-admin", path="/")
     client.headers.update({"Origin": "http://localhost:5173"})
     return client, processor, review_lifecycle
@@ -464,3 +451,58 @@ def test_delivery_payload_validation_blocks_urls_bad_paths_and_invalid_sha():
     bad = payload(head_sha="not-a-sha")
     with pytest.raises(WebhookError, match="invalid_pull_request_identity"):
         parse_delivery(json.dumps(bad).encode(), delivery_id=str(uuid.uuid4()), event="pull_request")
+
+
+def test_default_worker_routes_verified_hunks_and_skips_unverified_findings(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from mcp_server import hunk_review, routing
+    from mcp_server.github_policy import RepositoryActionConfig
+
+    monkeypatch.setenv("AI_CODE_REVIEWER_WEBHOOK_DB_PATH", str(tmp_path / "queue.sqlite3"))
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", SECRET)
+    monkeypatch.setenv("GITHUB_WEBHOOK_STATUS_TOKEN", STATUS_TOKEN)
+    monkeypatch.setenv("GITHUB_TOKEN", "offline")
+    policy = RepositoryActionConfig(publish_review_comments=True, allow_source_sharing=True)
+    monkeypatch.setattr(hunk_review, "load_repository_action_config", lambda: {"acme/demo": policy})
+    github = Mock()
+    github.get_pull.return_value = {
+        "state": "open", "head": {"sha": HEAD_SHA, "ref": "topic", "repo": {"full_name": "acme/demo"}},
+        "base": {"sha": BASE_SHA},
+    }
+    github.get_files.return_value = ([{
+        "filename": "demo.py", "status": "modified",
+        "patch": "@@ -2 +2 @@\n-    x = True\n+    x = bool == None\n@@ -4 +4 @@\n-y=1\n+y=2",
+    }], False, 1, None)
+    github.get_file.return_value = "if True:\r\n    x = bool == None\r\n\r\ny=2\r\n"
+    monkeypatch.setattr(hunk_review, "GitHubRESTClient", lambda token: github)
+    model = Mock()
+    model.detect_file.return_value = ('{"findings":[{"line":2,"rule":"E711"},'
+                                      '{"line":4,"rule":null,"issue":"Unverified claim"}]}')
+    model.retry_replacement.return_value = "    x = bool is None"
+    monkeypatch.setattr(hunk_review, "get_provider", lambda name: model)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    classify = Mock(return_value="easy")
+    post = Mock(return_value=True)
+    monkeypatch.setattr(routing, "classify_with_groq", classify)
+    monkeypatch.setattr(routing, "post_suggestion_comment", post)
+    route = Mock(wraps=routing.route_hunk)
+    monkeypatch.setattr(routing, "route_hunk", route)
+    from mcp_server.admin_auth import AdminAuthStore
+    from mcp_server.http_api import ReviewFixService
+    from mcp_server.state import LifecycleState
+    app = create_app(ReviewFixService(state=LifecycleState()), credentials=CredentialStore(),
+                     admin_auth=AdminAuthStore(tmp_path / "auth.sqlite3"))
+    body = raw_payload()
+    delivery = str(uuid.uuid4())
+    headers = signed_headers(body, delivery_id=delivery)
+    with TestClient(app) as client:
+        assert client.post("/api/github/webhook", content=body, headers=headers).status_code == 202
+        record = wait_delivery(client, delivery, {"partial"})
+        assert record["result"]["files"][0]["actions"] == ["suggestion_posted", "skipped"]
+        assert model.detect_file.call_count == 1
+        assert model.detect_file.call_args.args[1] == {2, 4}
+        classify.assert_not_called()
+        assert route.call_args.kwargs["label"] == "hard"
+        assert route.call_args.kwargs["patched_code"] == "if True:\r\n    x = bool is None\r\n\r\ny=2\r\n"
+        assert post.call_args.kwargs["proposed_code"] == "    x = bool is None"
+        assert post.call_args.kwargs["line_start"] == post.call_args.kwargs["line_end"] == 2

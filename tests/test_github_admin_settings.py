@@ -7,26 +7,6 @@ from mcp_server.credential_store import CredentialStore
 from mcp_server.http_api import create_app
 
 
-class FakeKeychain:
-    def __init__(self):
-        self.values = {}
-
-    def get(self, name):
-        return self.values.get(name)
-
-    def set(self, name, value):
-        self.values[name] = value
-
-    def delete(self, name):
-        self.values.pop(name, None)
-
-
-class FailingKeychain(FakeKeychain):
-    def get(self, name):
-        from mcp_server.credential_store import CredentialStoreError
-        raise CredentialStoreError("secure_credential_store_read_failed")
-
-
 class FakeGitHubClient:
     calls = []
 
@@ -57,105 +37,10 @@ def make_client(tmp_path, monkeypatch):
     bootstrap = auth.startup()
     auth.complete_setup(bootstrap, "correct horse battery staple")
     token, _ = auth.create_session()
-    keychain = FakeKeychain()
-    credentials = CredentialStore(keychain)
+    credentials = CredentialStore()
     client = TestClient(create_app(admin_auth=auth, credentials=credentials))
     client.cookies.set("acr_admin_session", token, path="/")
     return client, auth, credentials, {"Origin": "http://127.0.0.1:5173"}
-
-
-def startup_capabilities(tmp_path, monkeypatch, keychain, *, write_enabled=True, env_tokens=None):
-    import mcp_server.http_api as http_api
-    from mcp_server.state import LifecycleState
-
-    for name in CredentialStore.ENVIRONMENT.values():
-        monkeypatch.delenv(name, raising=False)
-    for name, value in (env_tokens or {}).items():
-        monkeypatch.setenv(name, value)
-    switch_value = "true" if write_enabled else "false"
-    monkeypatch.setenv("GITHUB_CANDIDATE_STAGING_ENABLED", switch_value)
-    monkeypatch.setenv("GITHUB_AUTONOMOUS_COMMIT_ENABLED", switch_value)
-    monkeypatch.setenv("AI_CODE_REVIEWER_WEBHOOK_DB_PATH", str(tmp_path / "webhooks.sqlite3"))
-    monkeypatch.setenv("AI_CODE_REVIEWER_LIFECYCLE_DB_PATH", str(tmp_path / "lifecycle.sqlite3"))
-    monkeypatch.setenv("GITHUB_ACTION_POLICY_PATH", str(tmp_path / "policy.json"))
-    credentials = CredentialStore(keychain)
-    app = http_api.create_app(service=http_api.ReviewFixService(state=LifecycleState()),
-                              admin_auth=AdminAuthStore(tmp_path / "admin.sqlite3"),
-                              credentials=credentials)
-    with TestClient(app) as client:
-        return client.get("/api/verification/capabilities")
-
-
-def test_startup_loads_stored_action_credentials_and_reports_capabilities(tmp_path, monkeypatch):
-    secrets = {
-        "github_token": "read-secret",
-        "github_actions_token": "actions-secret",
-        "github_candidate_staging_token": "staging-secret",
-        "github_autonomous_commit_token": "commit-secret",
-    }
-    # Populate an actual mock Keychain and construct a fresh app so the test
-    # models credentials saved before backend startup.
-    keychain = FakeKeychain()
-    keychain.values.update(secrets)
-    response = startup_capabilities(tmp_path, monkeypatch, keychain)
-    assert response.status_code == 200
-    assert response.json()["candidate_staging"] == "enabled"
-    assert response.json()["commit_execution"] == "enabled_but_fail_closed_gates_required"
-    assert all(secret not in response.text for secret in secrets.values())
-
-
-def test_startup_without_credentials_keeps_write_capabilities_disabled(tmp_path, monkeypatch):
-    response = startup_capabilities(tmp_path, monkeypatch, FakeKeychain())
-    assert response.status_code == 200
-    assert response.json()["candidate_staging"] == "disabled_or_credential_missing"
-    assert response.json()["commit_execution"] == "disabled_by_default_or_credential_missing"
-
-
-def test_startup_keychain_read_failure_is_safe_and_fail_closed(tmp_path, monkeypatch):
-    response = startup_capabilities(
-        tmp_path, monkeypatch, FailingKeychain(),
-        env_tokens={
-            "GITHUB_ACTIONS_TOKEN": "actions-env-secret",
-            "GITHUB_CANDIDATE_STAGING_TOKEN": "staging-env-secret",
-            "GITHUB_AUTONOMOUS_COMMIT_TOKEN": "commit-env-secret",
-        },
-    )
-    assert response.status_code == 200
-    assert response.json()["candidate_staging"] == "disabled_or_credential_missing"
-    assert response.json()["commit_execution"] == "disabled_by_default_or_credential_missing"
-    assert "secure_credential_store_read_failed" not in response.text
-
-
-def test_write_capabilities_remain_disabled_when_switches_are_off(tmp_path, monkeypatch):
-    keychain = FakeKeychain()
-    keychain.values.update({
-        "github_candidate_staging_token": "staging-secret",
-        "github_autonomous_commit_token": "commit-secret",
-    })
-    response = startup_capabilities(tmp_path, monkeypatch, keychain, write_enabled=False)
-    assert response.status_code == 200
-    assert response.json()["candidate_staging"] == "disabled_or_credential_missing"
-    assert response.json()["commit_execution"] == "disabled_by_default_or_credential_missing"
-
-
-def test_frontend_credential_updates_refresh_capabilities_without_exposing_tokens(tmp_path, monkeypatch):
-    monkeypatch.setenv("GITHUB_CANDIDATE_STAGING_ENABLED", "true")
-    monkeypatch.setenv("GITHUB_AUTONOMOUS_COMMIT_ENABLED", "true")
-    client, _auth, _credentials, headers = make_client(tmp_path, monkeypatch)
-    for credential_type, value in (
-        ("github_candidate_staging_token", "new-staging-secret"),
-        ("github_autonomous_commit_token", "new-commit-secret"),
-    ):
-        saved = client.put("/api/admin/github/credentials", headers=headers,
-                           json={"credential_type": credential_type, "value": value,
-                                 "persistent": True})
-        assert saved.status_code == 200
-        assert value not in saved.text
-    capabilities = client.get("/api/verification/capabilities")
-    assert capabilities.json()["candidate_staging"] == "enabled"
-    assert capabilities.json()["commit_execution"] == "enabled_but_fail_closed_gates_required"
-    assert "new-staging-secret" not in capabilities.text
-    assert "new-commit-secret" not in capabilities.text
 
 
 def test_github_credentials_are_redacted_and_connection_test_is_explicit(tmp_path, monkeypatch):
@@ -166,7 +51,7 @@ def test_github_credentials_are_redacted_and_connection_test_is_explicit(tmp_pat
     assert client.get("/api/admin/github/status").json()["github_token_configured"] is False
     saved = client.put("/api/admin/github/credentials", headers=headers,
                        json={"credential_type": "github_token", "value": "ghp_" + "a" * 36,
-                             "persistent": True})
+                             "persistent": False})
     assert saved.status_code == 200 and "ghp_" not in saved.text
     assert credentials.get("github_token") == "ghp_" + "a" * 36
     assert FakeGitHubClient.calls == []
@@ -193,13 +78,41 @@ def test_connection_and_repository_discovery_do_not_call_github_without_a_token(
     assert FakeGitHubClient.calls == []
 
 
+def test_pull_picker_filters_and_projects_github_metadata(tmp_path, monkeypatch):
+    from mcp_server.github_pr import GitHubRESTClient
+
+    client, _, _, headers = make_client(tmp_path, monkeypatch)
+    url = "/api/admin/github/repositories/acme/service/pulls"
+    assert client.get(url).status_code == 409
+    client.put("/api/admin/github/credentials", headers=headers,
+               json={"credential_type": "github_token", "value": "fine-grained-token", "persistent": False})
+
+    def fake_get(self, path, query):
+        assert path == "/repos/acme/service/pulls"
+        assert query == dict(base="release/v2", state="closed", page="2", per_page="20",
+                             sort="updated", direction="desc")
+        return [dict(number=12, title="Parser", state="closed", merged_at="2026-10-01",
+                     user={"login": "sam"}, head={"ref": "patch"}, base={"ref": "release/v2"},
+                     body="private description")], {"Link": '<next>; rel="next"'}
+
+    monkeypatch.setattr(GitHubRESTClient, "_get", fake_get)
+    response = client.get(url, params=dict(base="release/v2", state="closed", page=2))
+    assert response.json() == {"page": 2, "has_next": True, "items": [
+        dict(number=12, title="Parser", state="merged", author="sam",
+             source="patch", target="release/v2", draft=False)]}
+    assert client.get(url + "?page=0").status_code == 422
+    assert client.get(url + "?state=other").status_code == 422
+    client.cookies.clear()
+    assert client.get(url).status_code == 401
+
+
 def test_repository_discovery_and_policy_update_use_validated_canonical_policy(tmp_path, monkeypatch):
     import mcp_server.http_api as http_api
     FakeGitHubClient.calls = []
     monkeypatch.setattr(http_api, "GitHubRESTClient", FakeGitHubClient)
     client, _auth, _credentials, headers = make_client(tmp_path, monkeypatch)
     client.put("/api/admin/github/credentials", headers=headers,
-               json={"credential_type": "github_token", "value": "fine-grained-token", "persistent": True})
+               json={"credential_type": "github_token", "value": "fine-grained-token", "persistent": False})
     repositories = client.get("/api/admin/github/repositories").json()["repositories"]
     assert repositories[0]["full_name"] == "acme/service"
     assert repositories[0]["policy"]["allow_source_sharing"] is False

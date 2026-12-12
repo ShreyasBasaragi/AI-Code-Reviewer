@@ -1,3 +1,4 @@
+import os
 import json
 import io
 import sys
@@ -58,16 +59,6 @@ class OfflineProvider:
         })
 
 
-class OfflineCredentialBackend:
-    def get(self, _name):
-        return None
-
-    def set(self, _name, _value):
-        raise AssertionError("The integration test must not write credentials.")
-
-    def delete(self, _name):
-        return None
-
 
 def _app(state_dir, auth, provider=None):
     state = LifecycleState(
@@ -78,7 +69,7 @@ def _app(state_dir, auth, provider=None):
         retriever=lambda _code: [],
         state=state,
     )
-    credentials = CredentialStore(OfflineCredentialBackend())
+    credentials = CredentialStore()
     app = create_app(service, admin_auth=auth, credentials=credentials)
     return app, service
 
@@ -163,8 +154,9 @@ def test_local_http_workflow_starts_persists_recovers_and_shuts_down(tmp_path, m
         assert exported.status_code == 200
         assert exported.json()["corrected_code"] == "def value():\n    return 2\n"
     assert provider.model == "offline-task7-fixture"
-    assert lifecycle_path.stat().st_mode & 0o777 == 0o600
-    assert webhook_path.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert lifecycle_path.stat().st_mode & 0o777 == 0o600
+        assert webhook_path.stat().st_mode & 0o777 == 0o600
 
     # A new app instance and lifecycle cache can recover the stored records
     # after a clean shutdown. The authentication session is also persisted.

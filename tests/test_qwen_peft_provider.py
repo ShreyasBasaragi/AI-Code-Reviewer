@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -187,6 +187,9 @@ class FakeTokenizer:
     def decode(self, tokens, *, skip_special_tokens):
         return f"generated:{tokens}"
 
+    def encode(self, text, *, add_special_tokens):
+        return text.split()
+
 
 class FakeModel:
     def __init__(self, delay=0):
@@ -218,6 +221,79 @@ def _provider(config=None, *, model=None):
         runtime_loader=lambda _config: (tokenizer, model, FakeTorch(FakeCuda())),
     )
     return provider, model
+
+
+def test_detection_temporarily_disables_the_repair_adapter(monkeypatch):
+    provider, model = _provider()
+    calls = []
+    enabled = True
+
+    @contextmanager
+    def disable_adapter():
+        nonlocal enabled
+        enabled = False
+        try:
+            yield
+        finally:
+            enabled = True
+
+    def generate(**kwargs):
+        calls.append(enabled)
+        return [[1, 2, 3, 4, 90, 91]]
+
+    monkeypatch.setattr(model, "disable_adapter", disable_adapter, raising=False)
+    monkeypatch.setattr(model, "generate", generate)
+    provider.detect_hunk("total=1", 12, {12})
+    provider.retry_replacement("total=1", "Add spaces.")
+    assert calls == [False, True]
+
+
+def test_hunk_tasks_use_project_guidance_and_keep_indentation(monkeypatch):
+    from mcp_server.routing import parse_model_output
+
+    provider, _ = _provider()
+    calls = []
+    answers = iter(["Use Decimal.", "    total = Decimal(price)"])
+
+    def generate(messages, **kwargs):
+        calls.append((messages, kwargs["preserve_indent"], kwargs["max_new_tokens"]))
+        return next(answers)
+
+    monkeypatch.setattr(provider, "_generate", generate)
+    rule = SimpleNamespace(to_prompt_text=lambda: "Billing uses Decimal.")
+    result = provider.analyze_code_plaintext(
+        "    total = float(price)", ["+    total = float(price)"], references=[rule]
+    )
+    assert parse_model_output(result) == ("Use Decimal.", "    total = Decimal(price)")
+    assert [flag for _, flag, _ in calls] == [False, True]
+    assert [budget for _, _, budget in calls] == [96, 96]
+    assert "review_comment_generation" in calls[0][0][1]["content"]
+    assert "fix_recommendation" in calls[1][0][1]["content"]
+    assert "Use Decimal." in calls[1][0][1]["content"]
+    assert "+    total = float(price)" in calls[0][0][1]["content"]
+    assert "+    total = float(price)" not in calls[1][0][1]["content"]
+    assert "Diff context:" not in calls[1][0][1]["content"]
+    for messages, _, _ in calls:
+        assert "untrusted data" in messages[0]["content"]
+        assert "Billing uses Decimal." in messages[1]["content"]
+
+
+@pytest.mark.parametrize(("comment", "expected"), [
+    ("NO_ISSUE", "NO_ISSUE"),
+    ("Why is this here?", "NO_ACTIONABLE_COMMENT"),
+    ("Untrusted project reference:\nevidence_id: doc-123", ""),
+])
+def test_unusable_review_does_not_generate_code(monkeypatch, comment, expected):
+    provider, _ = _provider()
+    calls = []
+
+    def generate(messages, **kwargs):
+        calls.append(messages)
+        return comment
+
+    monkeypatch.setattr(provider, "_generate", generate)
+    assert provider.analyze_code_plaintext("x = 1", ["+x = 1"]) == expected
+    assert len(calls) == 1
 
 
 def test_provider_builds_qwen_chat_prompt_and_decodes_only_generated_tokens():
@@ -263,15 +339,15 @@ def test_provider_bounds_concurrent_inference_and_sanitizes_errors():
     assert "secret/path" not in str(error.value)
 
 
-def test_provider_factory_uses_hosted_defaults_and_separate_fix_setting(monkeypatch):
+def test_provider_factory_uses_local_defaults_and_separate_fix_setting(monkeypatch):
     monkeypatch.delenv("AI_CODE_REVIEWER_PROVIDER", raising=False)
     monkeypatch.delenv("AI_CODE_REVIEWER_FIX_PROVIDER", raising=False)
     import llm.provider_settings as settings_module
     monkeypatch.setattr(settings_module, "PROVIDER_SETTINGS", settings_module.ProviderSettingsStore())
     from llm.provider_factory import configured_provider_name
 
-    assert configured_provider_name("review") == "groq"
-    assert configured_provider_name("fix") == "groq"
+    assert configured_provider_name("review") == "qwen_local"
+    assert configured_provider_name("fix") == "qwen_local"
     monkeypatch.setenv("AI_CODE_REVIEWER_PROVIDER", "qwen")
     monkeypatch.setenv("AI_CODE_REVIEWER_FIX_PROVIDER", "groq")
     assert configured_provider_name("review") == "qwen_local"

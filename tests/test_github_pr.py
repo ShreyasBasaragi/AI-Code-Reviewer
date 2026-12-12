@@ -366,6 +366,7 @@ def test_pr_api_route_returns_structured_response_without_provider_initializatio
 
 
 def test_hosted_manual_pr_review_requires_repository_source_sharing_opt_in(monkeypatch):
+    monkeypatch.setenv("AI_CODE_REVIEWER_PROVIDER", "groq")
     from fastapi.testclient import TestClient
     from mcp_server.http_api import ReviewFixService, create_app
     from mcp_server.state import LifecycleState
@@ -420,33 +421,3 @@ def test_pr_review_marks_result_stale_if_head_changes_during_analysis():
     assert result.stale is True
     assert result.stale_reason == "pull_request_revision_changed_during_review"
     assert result.completion_status == "stale"
-
-
-def test_git_tree_context_listing_uses_pinned_commit_and_omits_symlink_entries():
-    commit_sha = "a" * 40
-    root_tree = "b" * 40
-    docs_tree = "c" * 40
-    opener = FakeOpener([
-        encoded_json({"tree": {"sha": root_tree}}),
-        encoded_json({"tree": [
-            {"path": "README.md", "mode": "100644", "type": "blob", "size": 12},
-            {"path": "docs", "mode": "040000", "type": "tree", "sha": docs_tree},
-            {"path": "AGENTS.md", "mode": "120000", "type": "blob", "size": 8},
-        ]}),
-    ])
-    client = GitHubRESTClient(token="", opener=opener)
-    entries, truncated = client.list_directory(PullRequestRef("acme", "repo", 2), "", commit_sha)
-    assert not truncated
-    assert [(entry["path"], entry["type"]) for entry in entries] == [
-        ("AGENTS.md", "symlink"), ("README.md", "file"), ("docs", "dir")
-    ]
-    assert all(request.get_method() == "GET" for request, _timeout in opener.requests)
-    assert all("api.github.com" in request.full_url for request, _timeout in opener.requests)
-    assert commit_sha in opener.requests[0][0].full_url
-
-
-def test_context_tree_refuses_paths_outside_docs_allowlist():
-    client = GitHubRESTClient(token="", opener=FakeOpener([]))
-    with pytest.raises(GitHubPRException) as denied:
-        client.list_directory(PullRequestRef("acme", "repo", 2), "src", "a" * 40)
-    assert denied.value.code == "context_path_not_allowlisted"

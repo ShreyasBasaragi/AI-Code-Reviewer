@@ -13,8 +13,21 @@ from review_schema import (
     groq_static_finding_assessment_format,
     groq_review_response_format,
 )
-from mcp_server.confidence import valid_model_confidence_estimate
-from evaluation.rate_limit import RATE_HEADERS, estimate_tokens, response_metadata
+import math
+from typing import Any
+
+def valid_model_confidence_estimate(value: Any) -> Optional[float]:
+    """Validate a model's subjective score without treating it as calibration."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        score = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(score) or not 0 <= score <= 1:
+        return None
+    return score
+
 
 
 DEFAULT_MODEL = "openai/gpt-oss-20b"
@@ -65,7 +78,7 @@ def _groq_classification_response_format():
 
 class GroqLLM(BaseLLM):
     """
-    Temporary Groq-backed implementation of the Critique LLM interface.
+    Temporary Groq-backed implementation of the CodeMentor LLM interface.
 
     This class is intentionally independent of the RAG implementation.
     """
@@ -116,7 +129,7 @@ class GroqLLM(BaseLLM):
             context_text = "No relevant RAG context was retrieved."
 
         return f"""
-You are Critique, an AI code-review assistant.
+You are CodeMentor, an AI code-review assistant.
 
 Your job is to analyze the supplied code or pull-request diff and identify
 meaningful software-quality issues.
@@ -361,30 +374,19 @@ Respond with the JSON classification."""
                 "assessment_source": "groq_independent_static_assessment",
                 "model_confidence_estimate": score}
 
-    def estimate_request_tokens(self, code: str, context: List[str]) -> dict:
-        """Estimate the complete review request without loading a tokenizer/model."""
-        prompt = self._build_prompt(code, context)
-        system = ("You are a precise software code reviewer. "
-                  "Use supplied retrieval context as evidence, "
-                  "but make your own judgment from the code.")
-        return estimate_tokens(system + "\n" + prompt, output_allowance=1024)
-
     def _create_completion(self, **kwargs):
         completions = self.client.chat.completions
         raw_api = getattr(completions, "with_raw_response", None)
-        if raw_api is None:
-            response = completions.create(**kwargs)
-            self.last_response_metadata = response_metadata(response)
-            return response
-        raw = raw_api.create(**kwargs)
-        response = raw.parse()
-        raw_headers = getattr(raw, "headers", {})
-        self.last_response_metadata = response_metadata(response)
-        self.last_response_metadata["headers"] = {
-            str(key).lower(): str(value) for key, value in raw_headers.items()
-            if str(key).lower() in RATE_HEADERS
+        raw = raw_api.create(**kwargs) if raw_api else None
+        response = raw.parse() if raw is not None else completions.create(**kwargs)
+        usage = getattr(response, "usage", None)
+        self.last_response_metadata = {
+            "usage": {key: getattr(usage, key, None) for key in
+                      ("prompt_tokens", "completion_tokens", "total_tokens")},
+            "headers": {key.lower(): str(value) for key, value in getattr(raw, "headers", {}).items()
+                        if key.lower().startswith("x-ratelimit-") or key.lower() == "retry-after"},
+            "sdk_retries": getattr(raw, "retries_taken", None),
         }
-        self.last_response_metadata["sdk_retries"] = getattr(raw, "retries_taken", None)
         return response
 
     def generate_fix(

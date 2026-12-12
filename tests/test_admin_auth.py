@@ -11,19 +11,6 @@ from mcp_server.credential_store import CredentialStore
 from mcp_server.http_api import create_app
 
 
-class FakeKeychain:
-    def __init__(self):
-        self.values = {}
-
-    def get(self, name):
-        return self.values.get(name)
-
-    def set(self, name, value):
-        self.values[name] = value
-
-    def delete(self, name):
-        self.values.pop(name, None)
-
 
 def create_admin(path):
     store = AdminAuthStore(path)
@@ -57,8 +44,9 @@ def test_first_run_bootstrap_is_hashed_single_use_and_session_survives_restart(t
     session, ttl = store.login("correct horse battery staple", "127.0.0.1")
     restarted = AdminAuthStore(path)
     assert ttl == 900 and restarted.valid_session(session)
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
 
 
 def test_login_rate_limit_and_session_expiry(tmp_path):
@@ -130,7 +118,7 @@ def test_startup_prints_configured_urls_recovery_and_bootstrap_only_once(tmp_pat
     monkeypatch.setattr(PROCESS_STATE, "persistence_store",
                         SQLiteLifecycleStore(tmp_path / "lifecycle.sqlite3"))
     auth = AdminAuthStore(tmp_path / "admin.sqlite3")
-    app = create_app(admin_auth=auth, credentials=CredentialStore(FakeKeychain()))
+    app = create_app(admin_auth=auth, credentials=CredentialStore())
     with TestClient(app):
         first = capsys.readouterr().out
     assert "API: http://127.0.0.1:9123" in first
@@ -151,7 +139,7 @@ def test_bootstrap_credential_can_be_withheld_from_deployment_logs(tmp_path, mon
     auth = AdminAuthStore(tmp_path / "auth.sqlite3")
     bootstrap = auth.startup()
     monkeypatch.setenv("AI_CODE_REVIEWER_PRINT_BOOTSTRAP_CREDENTIAL", "false")
-    _print_startup_summary(auth, CredentialStore(FakeKeychain()), bootstrap)
+    _print_startup_summary(auth, CredentialStore(), bootstrap)
     output = capsys.readouterr().out
     assert "Bootstrap credential withheld from logs" in output
     assert bootstrap not in output
@@ -161,7 +149,7 @@ def test_setup_login_logout_and_csrf_use_cookie_session(tmp_path, monkeypatch):
     monkeypatch.setenv("AI_CODE_REVIEWER_ADMIN_TOKEN", "legacy-token-for-migration-0123456789")
     auth = AdminAuthStore(tmp_path / "auth.sqlite3")
     bootstrap = auth.startup()
-    client = TestClient(create_app(admin_auth=auth, credentials=CredentialStore(FakeKeychain())))
+    client = TestClient(create_app(admin_auth=auth, credentials=CredentialStore()))
     origin = {"Origin": "http://127.0.0.1:5173"}
     bad = client.post("/api/admin/setup", json={"bootstrap_credential": "invalid-bootstrap-credential-long",
                      "password": "correct horse battery staple", "password_confirmation": "correct horse battery staple"}, headers=origin)
@@ -182,7 +170,7 @@ def test_setup_login_logout_and_csrf_use_cookie_session(tmp_path, monkeypatch):
 def test_first_run_setup_rejects_remote_peer_and_forwarded_peer_headers(tmp_path):
     auth = AdminAuthStore(tmp_path / "auth.sqlite3")
     bootstrap = auth.startup()
-    app = create_app(admin_auth=auth, credentials=CredentialStore(FakeKeychain()))
+    app = create_app(admin_auth=auth, credentials=CredentialStore())
     payload = {"bootstrap_credential": bootstrap, "password": "correct horse battery staple",
                "password_confirmation": "correct horse battery staple"}
     remote = TestClient(app, client=("203.0.113.10", 1234))
@@ -200,7 +188,7 @@ def test_legacy_token_remains_available_only_as_documented_migration_path(tmp_pa
     legacy = "legacy-admin-token-minimum-32-characters"
     monkeypatch.setenv("AI_CODE_REVIEWER_ADMIN_TOKEN", legacy)
     client = TestClient(create_app(admin_auth=AdminAuthStore(tmp_path / "auth.sqlite3"),
-                                   credentials=CredentialStore(FakeKeychain())))
+                                   credentials=CredentialStore()))
     response = client.post("/api/admin/session", json={"admin_token": legacy},
                            headers={"Origin": "http://127.0.0.1:5173"})
     assert response.status_code == 200

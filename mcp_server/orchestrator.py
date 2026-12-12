@@ -1,28 +1,4 @@
-"""
-CRITIQUE ORCHESTRATOR  -- End-to-End GitHub PR Review Pipeline
-=============================================================
-
-This is the SINGLE integration point that wires the three standalone modules:
-
-    1. RAG module       -> retrieve_context(code) -> list[str]
-    2. LLM module       -> analyze_code(code, context) -> str
-    3. GitHub/MCP module  -> fetch PR diff, post review comment
-
-Pipeline flow (updated):
-    GitHub PR event  -> Fetch diff  -> RAG retrieval
-     -> Groq classifies issue (Easy/Hard)
-     -> Local Qwen LLM analyzes code
-     -> If Easy: Qwen generates fix
-     -> If Hard: Qwen describes issue (no fix)
-     -> Post comment to PR  -> Log result
-
-Provider roles:
-    - Groq API:          Classification only (Easy vs Hard)
-    - Local Qwen LLM:    Primary for analysis, fixes, and issue descriptions
-
-This file is the ONLY file that imports from all three modules,
-keeping the module boundaries clean.
-"""
+"""Structured manual reviews and the shared fix lifecycle for FastAPI and MCP."""
 
 import os
 os.environ.setdefault("USE_TF", "0")
@@ -30,13 +6,11 @@ os.environ.setdefault("USE_TORCH", "1")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
-import json
 import logging
 import datetime
 import time
-from pathlib import Path
 from typing import Callable, List, Dict, Any, Optional, Sequence, Union
-from dataclasses import dataclass, field, asdict, replace
+from dataclasses import dataclass, field, replace
 
 from llm.base import BaseLLM
 from fix_generation import FixCandidate, failed_fix_candidate, parse_fix_response
@@ -48,7 +22,7 @@ from fix_lifecycle import (
     export_fix_candidate as _export_fix_candidate,
     reject_fix_candidate as _reject_fix_candidate,
 )
-from review_schema import RetrievedEvidence, ReviewResponse, parse_review_response
+from review_schema import RetrievedEvidence, ReviewFinding, ReviewResponse, parse_review_response
 from static_analysis import StaticAnalysisResult, analyze_python
 
 logger = logging.getLogger("critique.orchestrator")
@@ -63,7 +37,7 @@ class PipelineResult:
     """Complete record of one pipeline run, for logging and debugging."""
     file_path: str                       # Which file in the PR was reviewed
     code_snippet: str                    # The actual code / diff that was analyzed
-    retrieved_context: List[str]         # What the RAG module returned
+    retrieved_context: List[str]         # Caller-supplied references
     llm_output: str                      # Raw text from the fine-tuned model
     review_response: ReviewResponse      # Validated structured response and raw output
     retrieved_evidence: List[RetrievedEvidence]
@@ -80,7 +54,6 @@ class PipelineResult:
 
 # -------------------------------------------------------------
 # CLASSIFICATION  -- Easy vs Hard
-# Primary: Groq API classifies issues
 # Fallback: keyword/heuristic-based if Groq is unavailable
 # -------------------------------------------------------------
 
@@ -127,183 +100,10 @@ def _classify_review_keywords(llm_output: str) -> tuple[str, str]:
     return "Hard", "No classification keywords matched -- defaulting to Hard for safety"
 
 
-def classify_review_with_groq(code: str, context: list[str]) -> tuple[str, str, str]:
-    """Classify a code issue as Easy or Hard using Groq API.
-
-    Falls back to keyword-based classification if Groq is unavailable.
-
-    Args:
-        code: Source code or diff to classify.
-        context: Retrieved RAG context snippets.
-
-    Returns:
-        Tuple of (classification, reason, source) where source is
-        "groq", "keyword_fallback", or "default".
-    """
-    try:
-        import os
-        groq_key = os.getenv("GROQ_API_KEY")
-        if not groq_key:
-            logger.warning("GROQ_API_KEY not set -- falling back to keyword classification")
-            classification, reason = _classify_review_keywords(code)
-            return classification, reason, "keyword_fallback"
-
-        from llm.groq_client import GroqLLM
-        groq = GroqLLM(api_key=groq_key)
-        classification, reason = groq.classify_code_issue(code, context)
-        logger.info(f"Groq classification: {classification} -- {reason}")
-        return classification, reason, "groq"
-    except Exception as exc:
-        logger.warning(
-            "Groq classification failed (%s: %s) -- falling back to keyword classification",
-            type(exc).__name__, exc,
-        )
-        classification, reason = _classify_review_keywords(code)
-        return classification, f"[Groq fallback] {reason}", "keyword_fallback"
-
-
 def classify_review(llm_output: str) -> tuple[str, str]:
-    """Legacy keyword-based classifier (kept for backward compatibility).
-
-    The pipeline now primarily uses classify_review_with_groq() instead.
-    """
     return _classify_review_keywords(llm_output)
 
 
-# -------------------------------------------------------------
-# GITHUB COMMENT POSTING
-# -------------------------------------------------------------
-
-def post_review_comment_to_pr(
-    owner: str,
-    repo: str,
-    pr_number: int,
-    comment_body: str,
-    github_token: Optional[str] = None,
-) -> bool:
-    """
-    Post a review comment to a GitHub pull request using the REST API.
-
-    Posts a top-level issue comment (not an inline line comment) so it
-    appears in the PR's conversation timeline.
-
-    Args:
-        owner: Repository owner (e.g. "ShreyasBasaragi")
-        repo: Repository name (e.g. "AI-Code-Reviewer")
-        pr_number: Pull request number
-        comment_body: Markdown-formatted comment text to post
-        github_token: GitHub personal access token (falls back to env var)
-
-    Returns:
-        True if comment was posted successfully, False otherwise.
-
-    Raises:
-        RuntimeError: If posting fails due to auth or network issues.
-    """
-    import urllib.request
-    import urllib.error
-
-    token = github_token or os.getenv("GITHUB_TOKEN")
-    if not token:
-        raise RuntimeError(
-            "GITHUB_TOKEN not set. Provide a token via argument or "
-            "set the GITHUB_TOKEN environment variable."
-        )
-
-    # GitHub Issues API  -- PRs are a superset of issues, so we post
-    # to the issues endpoint which creates a conversation comment
-    url = f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments"
-
-    payload = json.dumps({"body": comment_body}).encode("utf-8")
-
-    headers = {
-        "Accept": "application/vnd.github.v3+json",
-        "Authorization": f"Bearer {token}",
-        "User-Agent": "Critique-AI-Code-Reviewer",
-        "Content-Type": "application/json",
-    }
-
-    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-
-    try:
-        with urllib.request.urlopen(req) as response:
-            if response.status in (200, 201):
-                logger.info(f"Successfully posted review comment to PR #{pr_number}")
-                return True
-            else:
-                logger.warning(f"Unexpected HTTP status {response.status} posting comment")
-                return False
-    except urllib.error.HTTPError as err:
-        body = err.read().decode("utf-8", errors="replace") if err.fp else ""
-        raise RuntimeError(
-            f"GitHub API error {err.code} posting comment to "
-            f"{owner}/{repo}#{pr_number}: {err.reason}\n{body}"
-        ) from err
-    except urllib.error.URLError as err:
-        raise RuntimeError(f"Network error posting comment: {err.reason}") from err
-
-
-def format_review_comment(
-    file_path: str,
-    classification: str,
-    classification_reason: str,
-    llm_output: str,
-    fix_output: Optional[str] = None,
-    issue_description: Optional[str] = None,
-) -> str:
-    """
-    Format the final GitHub PR comment in clean Markdown.
-
-    For Easy issues: includes the LLM review + generated fix.
-    For Hard issues: includes the LLM review + detailed issue description.
-
-    Args:
-        file_path: The file being reviewed
-        classification: "Easy" or "Hard"
-        classification_reason: Why it was classified that way
-        llm_output: Raw review text from the fine-tuned model
-        fix_output: Fix generated by local LLM (Easy issues only)
-        issue_description: Detailed issue description (Hard issues only)
-
-    Returns:
-        Markdown-formatted comment string ready to post to GitHub.
-    """
-    badge = "\u2705 [Easy]" if classification == "Easy" else "\u26a0\ufe0f [Hard]"
-
-    parts = [
-        f"## Critique -- AI Code Review\n\n",
-        f"**File:** `{file_path}`\n",
-        f"**Classification:** {badge}\n",
-        f"**Reason:** {classification_reason}\n\n",
-        f"---\n\n",
-        f"### Review\n\n",
-        f"{llm_output}\n\n",
-    ]
-
-    if classification == "Easy" and fix_output:
-        parts.append(f"---\n\n")
-        parts.append(f"### \u2728 Suggested Fix (auto-generated by local Qwen LLM)\n\n")
-        parts.append(f"{fix_output}\n\n")
-    elif classification == "Hard" and issue_description:
-        parts.append(f"---\n\n")
-        parts.append(f"### \U0001f50d Detailed Issue Description (by local Qwen LLM)\n\n")
-        parts.append(f"{issue_description}\n\n")
-
-    parts.append(f"---\n")
-    parts.append(
-        f"*Generated by [Critique](https://github.com/ShreyasBasaragi/AI-Code-Reviewer) -- "
-        f"Classification: Groq API | Analysis & Fixes: Fine-tuned Qwen 2.5 Coder 3B*"
-    )
-    return "".join(parts)
-
-
-# -------------------------------------------------------------
-# CORE PIPELINE  -- The single orchestration function
-# -------------------------------------------------------------
-
-# Lazy-loaded LLM instances (shared across all pipeline calls)
-# Primary review/fix provider: local Qwen LLM
-# Classification provider: Groq API (via classify_review_with_groq)
 _llm_instance = None
 _fix_llm_instance = None
 _llm_settings_generation = None
@@ -356,63 +156,18 @@ def run_review_pipeline(
     supplemental_evidence: Optional[Sequence[RetrievedEvidence]] = None,
     phase_timings: Optional[Dict[str, float]] = None,
 ) -> PipelineResult:
-    """
-    Run the complete Critique review pipeline on a single code snippet.
-
-    This is the core orchestration function that calls all three modules
-    in sequence: RAG  -> LLM  -> Classification  -> (optionally) GitHub post.
-
-    Pipeline steps:
-      1. Call retrieve_context(code) from the RAG module
-      2. Call analyze_code(code, context) from the LLM module
-      3. Classify the LLM output as Easy or Hard
-      4. Optionally post a formatted comment to the GitHub PR
-      5. Optionally trigger a Windows desktop toast notification
-      6. Return a PipelineResult with full traceability
-
-    Error handling:
-      - If RAG fails  -> proceed with empty context (LLM still runs)
-      - If LLM fails  -> post a fallback "analysis unavailable" comment
-      - If GitHub post fails  -> record the error but don't crash
-
-    Args:
-        code: Source code string or unified diff to review.
-        file_path: Path of the file being reviewed (for display).
-        owner: GitHub repo owner (required if post_to_github=True).
-        repo: GitHub repo name (required if post_to_github=True).
-        pr_number: PR number (required if post_to_github=True).
-        post_to_github: Whether to actually post the comment to GitHub.
-        github_token: GitHub token (falls back to GITHUB_TOKEN env var).
-        notify_desktop: Whether to fire a Windows desktop toast alert.
-
-    Returns:
-        PipelineResult dataclass with full pipeline trace for logging.
-    """
+    """Review one source file with optional caller-supplied evidence."""
     pipeline_started = time.perf_counter()
     phase_timings = phase_timings if phase_timings is not None else {}
     logger.info(f"=== Pipeline start: {file_path} ===")
 
-    # -- STEP 1: RAG Context Retrieval ------------------------
+    # Optional evidence supplied by the caller.
     retrieved_context: List[str] = []
     retrieved_evidence: List[RetrievedEvidence] = []
     retrieval_error: Optional[str] = None
     retrieval_started = time.perf_counter()
     try:
-        logger.info("[Step 1/5] Retrieving RAG context from ChromaDB...")
-        if retriever is None:
-            from rag.retrieve import retrieve_evidence_with_diagnostics
-
-            def retriever(source: str):
-                evidence, diagnostics = retrieve_evidence_with_diagnostics(source)
-                if diagnostics.get("status") == "errored":
-                    from rag.retrieve_v3 import RAGConfigurationError
-
-                    error_type = diagnostics.get("error_type", "unknown")
-                    raise RAGConfigurationError(
-                        f"configured RAG corpus could not be queried ({error_type})"
-                    )
-                return evidence
-        retrieved = retriever(code)
+        retrieved = retriever(code) if retriever else []
         for item in retrieved or []:
             if isinstance(item, RetrievedEvidence):
                 retrieved_evidence.append(item)
@@ -447,27 +202,6 @@ def run_review_pipeline(
     logger.info("  -> Total evidence snippets: %d", len(retrieved_context))
     phase_timings["rag_retrieval_seconds"] = time.perf_counter() - retrieval_started
 
-    # -- STEP 2: Groq classifies issue as Easy or Hard ----------
-    classification = "Hard"
-    classification_reason = "Default"
-    classification_source = "default"
-    classification_started = time.perf_counter()
-    try:
-        logger.info("[Step 2/6] Classifying issue with Groq API (Easy/Hard)...")
-        classification, classification_reason, classification_source = \
-            classify_review_with_groq(code, retrieved_context)
-        logger.info(
-            f"   -> Classification: {classification} ({classification_reason}) "
-            f"[source: {classification_source}]"
-        )
-    except Exception as e:
-        logger.warning(f"   -> Classification failed ({type(e).__name__}). Defaulting to Hard.")
-        classification = "Hard"
-        classification_reason = f"Classification error ({type(e).__name__}) -- defaulting to Hard"
-        classification_source = "default"
-    phase_timings["classification_seconds"] = time.perf_counter() - classification_started
-
-    # -- STEP 3: Local Qwen LLM analyzes the code -------------
     llm_output = ""
     llm_failed = False
     model_error: Optional[str] = None
@@ -481,7 +215,7 @@ def run_review_pipeline(
     except Exception as e:
         logger.error("   -> Local Qwen LLM inference failed (%s).", type(e).__name__)
         llm_output = (
-            f"[WARNING] **Critique was unable to complete automated analysis for `{file_path}`.**\n\n"
+            f"[WARNING] **CodeMentor was unable to complete automated analysis for `{file_path}`.**\n\n"
             f"Provider error type: `{type(e).__name__}`.\n\n"
             f"Please review this file manually."
         )
@@ -532,100 +266,7 @@ def run_review_pipeline(
             static_analysis_error=_static_error_payload(static_result),
         )
 
-    # -- STEP 4: Based on classification, Qwen generates fix OR describes issue --
-    fix_output: Optional[str] = None
-    issue_description: Optional[str] = None
-
-    if llm_failed:
-        classification = "Hard"
-        classification_reason = "LLM inference failed -- defaulting to Hard for manual review"
-        classification_source = "default"
-    elif classification == "Easy":
-        # EASY issue -> Local Qwen generates a fix
-        fix_started = time.perf_counter()
-        try:
-            logger.info("[Step 4/6] Easy issue detected -- Qwen LLM generating fix...")
-            if review_response.valid and review_response.findings:
-                # Pick the first finding to generate a fix for
-                finding = review_response.findings[0]
-                fix_llm = llm if llm is not None else _get_fix_llm()
-                raw_fix = fix_llm.generate_fix(code, finding, retrieved_context)
-                fix_output = raw_fix
-                logger.info(f"   -> Qwen generated fix ({len(raw_fix)} chars).")
-            else:
-                fix_output = None
-                logger.info("   -> No actionable findings to fix (review valid=%s, findings=%d).",
-                            review_response.valid, len(review_response.findings))
-        except Exception as e:
-            logger.warning(f"   -> Fix generation failed ({type(e).__name__}: {e}). Fix will be empty.")
-            fix_output = None
-        phase_timings["fix_generation_seconds"] = time.perf_counter() - fix_started
-    else:
-        # HARD issue -> Local Qwen describes the issue in detail (no fix)
-        describe_started = time.perf_counter()
-        try:
-            logger.info("[Step 4/6] Hard issue detected -- Qwen LLM describing issue...")
-            describe_llm = llm if llm is not None else _get_llm()
-            describe_fn = getattr(describe_llm, "describe_issue", None)
-            if callable(describe_fn):
-                issue_description = describe_fn(code, retrieved_context)
-            else:
-                # Fallback: use analyze_code output as the description
-                issue_description = llm_output
-            logger.info(f"   -> Qwen generated issue description ({len(issue_description or '')} chars).")
-        except Exception as e:
-            logger.warning(f"   -> Issue description failed ({type(e).__name__}: {e}). Using LLM output.")
-            issue_description = llm_output
-        phase_timings["issue_description_seconds"] = time.perf_counter() - describe_started
-
-    # -- STEP 5: Post comment to GitHub PR --------------------
-    comment_posted = False
-    comment_post_error = None
-
-    comment_body = format_review_comment(
-        file_path=file_path,
-        classification=classification,
-        classification_reason=classification_reason,
-        llm_output=llm_output,
-        fix_output=fix_output,
-        issue_description=issue_description,
-    )
-
-    if post_to_github and owner and repo and pr_number and not review_response.valid:
-        comment_post_error = "Skipped GitHub posting because the model response failed validation."
-        logger.warning(comment_post_error)
-    elif post_to_github and owner and repo and pr_number:
-        try:
-            logger.info(f"[Step 5/6] Posting review comment to {owner}/{repo}#{pr_number}...")
-            comment_posted = post_review_comment_to_pr(
-                owner=owner,
-                repo=repo,
-                pr_number=pr_number,
-                comment_body=comment_body,
-                github_token=github_token,
-            )
-            logger.info(f"   -> Comment posted successfully: {comment_posted}")
-        except Exception as e:
-            comment_post_error = str(e)
-            logger.error(f"   -> Failed to post comment: {e}")
-    else:
-        logger.info("[Step 5/6] Skipping GitHub post (post_to_github=False or missing params).")
-
-    # -- STEP 6: Desktop notification -------------------------
-    if notify_desktop and review_response.valid:
-        try:
-            from mcp_server.notifier import notify_user_if_issue
-            logger.info("[Step 6/6] Checking if desktop notification should fire...")
-            notified = notify_user_if_issue(llm_output, file_path=file_path)
-            if notified:
-                logger.info("   -> Desktop toast notification dispatched.")
-            else:
-                logger.info("   -> No critical issues -- toast suppressed.")
-        except Exception as e:
-            logger.warning(f"   -> Desktop notification failed: {e}")
-    else:
-        logger.info("[Step 6/6] Desktop notifications disabled.")
-
+    classification, classification_reason = classify_review(llm_output) if not llm_failed else ("Hard", "Provider failed")
     # -- Build and return the pipeline result ------------------
     phase_timings["total_review_seconds"] = time.perf_counter() - pipeline_started
     result = PipelineResult(
@@ -637,15 +278,13 @@ def run_review_pipeline(
         retrieved_evidence=retrieved_evidence,
         classification=classification,
         classification_reason=classification_reason,
-        classification_source=classification_source,
-        comment_posted=comment_posted,
-        comment_post_error=comment_post_error,
-        fix_output=fix_output,
-        issue_description=issue_description,
+        classification_source="keyword_fallback",
+        comment_posted=False,
+        comment_post_error=None,
         phase_timings=dict(phase_timings),
     )
 
-    logger.info(f"=== Pipeline complete: {file_path} -> {classification} ({classification_source}) ===\n")
+    logger.info(f"=== Pipeline complete: {file_path} -> {classification} ===\n")
     return result
 
 
@@ -762,7 +401,6 @@ def generate_fix_candidate(
 
 
 def _static_review_finding(item) -> "ReviewFinding":
-    from review_schema import ReviewFinding
 
     return ReviewFinding(
         title=item.title,
@@ -887,137 +525,3 @@ def export_fix(candidate: FixCandidate) -> FixExportResult:
 # -------------------------------------------------------------
 # PR EVENT HANDLER  -- Entry point for GitHub webhook events
 # -------------------------------------------------------------
-
-def handle_pr_event(
-    pr_data: Dict[str, Any],
-    github_token: Optional[str] = None,
-    notify_desktop: bool = True,
-) -> List[PipelineResult]:
-    """
-    Handle a GitHub pull request event end-to-end.
-
-    This is the top-level entry point that would be called by a
-    webhook listener. It:
-      1. Extracts owner/repo/pr_number from the PR event payload
-      2. Fetches the list of changed files and their diffs
-      3. Runs the full review pipeline on each changed file
-      4. Posts a comment for each file back to the PR
-      5. Returns all PipelineResult objects for logging
-
-    Args:
-        pr_data: GitHub webhook PR event payload (or a mock dict with
-                 keys: owner, repo, pr_number, and optionally files).
-        github_token: GitHub PAT. Falls back to GITHUB_TOKEN env var.
-        notify_desktop: Whether to fire Windows toast alerts.
-
-    Returns:
-        List of PipelineResult objects, one per reviewed file.
-    """
-    # Extract PR metadata from the event payload
-    owner = pr_data.get("owner", "")
-    repo = pr_data.get("repo", "")
-    pr_number = pr_data.get("pr_number", 0)
-    post_to_github = pr_data.get("post_to_github", False)
-
-    logger.info(f"+----------------------------------------------+")
-    logger.info(f"|  Handling PR event: {owner}/{repo}#{pr_number}")
-    logger.info(f"+----------------------------------------------+")
-
-    # --- Fetch changed files from GitHub if not provided ---
-    files = pr_data.get("files", None)
-
-    if files is None and owner and repo and pr_number:
-        try:
-            from rag.github.client import GitHubClient
-            client = GitHubClient(token=github_token)
-            logger.info(f"Fetching changed files from GitHub API for PR #{pr_number}...")
-            raw_files = client.get_pr_files(owner, repo, pr_number)
-            files = []
-            for f in raw_files:
-                files.append({
-                    "filename": f.get("filename", "unknown"),
-                    "patch": f.get("patch", ""),
-                    "status": f.get("status", "modified"),
-                })
-            logger.info(f"Fetched {len(files)} changed files from PR #{pr_number}.")
-        except Exception as e:
-            logger.error(f"Failed to fetch PR files from GitHub: {e}")
-            return []
-
-    if not files:
-        logger.warning("No files to review. Aborting pipeline.")
-        return []
-
-    # --- Run pipeline on each changed file ---
-    results: List[PipelineResult] = []
-
-    for file_info in files:
-        filename = file_info.get("filename", "unknown")
-        patch = file_info.get("patch", "")
-
-        # Skip non-code files (images, configs, lockfiles, etc.)
-        if not patch or not patch.strip():
-            logger.info(f"Skipping {filename}  -- no patch/diff content.")
-            continue
-
-        code_extensions = {".py", ".js", ".ts", ".java", ".go", ".rs", ".cpp", ".c", ".rb"}
-        ext = Path(filename).suffix.lower()
-        if ext not in code_extensions:
-            logger.info(f"Skipping {filename}  -- not a supported code file ({ext}).")
-            continue
-
-        result = run_review_pipeline(
-            code=patch,
-            file_path=filename,
-            owner=owner,
-            repo=repo,
-            pr_number=pr_number,
-            post_to_github=post_to_github,
-            github_token=github_token,
-            notify_desktop=notify_desktop,
-        )
-        results.append(result)
-
-    # --- Log summary ---
-    logger.info(f"PR #{pr_number} review complete: {len(results)} files reviewed.")
-    for r in results:
-        status = "[OK] Posted" if r.comment_posted else "[*] Local only"
-        logger.info(f"  {r.file_path}: {r.classification} [{status}]")
-
-    return results
-
-
-# -------------------------------------------------------------
-# PIPELINE RESULT LOGGING  -- Save results to JSON for debugging
-# -------------------------------------------------------------
-
-LOG_DIR = Path(__file__).resolve().parent / "logs"
-
-
-def save_pipeline_results(results: List[PipelineResult], label: str = "run") -> Path:
-    """
-    Save a list of PipelineResult objects to a timestamped JSON log file.
-
-    Args:
-        results: List of PipelineResult dataclass instances.
-        label: A short label for the log file name (e.g. "test", "pr-42").
-
-    Returns:
-        Path to the saved JSON log file.
-    """
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_file = LOG_DIR / f"pipeline_{label}_{timestamp}.json"
-
-    log_data = {
-        "label": label,
-        "timestamp": timestamp,
-        "total_files_reviewed": len(results),
-        "results": [asdict(r) for r in results],
-    }
-
-    with open(log_file, "w", encoding="utf-8") as f:
-        json.dump(log_data, f, indent=2, ensure_ascii=False)
-
-    logger.info(f"Pipeline results saved to: {log_file}")
-    return log_file

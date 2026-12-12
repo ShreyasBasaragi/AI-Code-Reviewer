@@ -1,9 +1,16 @@
+import { Knowledge, Notifications } from './Workspace'
+import { PullPicker } from './PullPicker'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError, utf8ByteLength } from './api'
 import { PythonEditor } from './PythonEditor'
 import { AISettings } from './AISettings'
 import type { ExportResponse, Finding, FixCandidate, GitHubPRReview, GitHubWebhookActionStatus, Review, VerificationReport } from './types'
 
+const pages = {
+  review: 'Code review', settings: 'AI Settings', github: 'GitHub Integration',
+  overview: 'Dashboard', prs: 'Review history', knowledge: 'Project knowledge',
+  notifications: 'Notifications', evaluation: 'Evaluation',
+}
 const MAX_CODE_BYTES = 512 * 1024
 const MAX_CODE_CHARACTERS = 200_000
 
@@ -51,15 +58,14 @@ export default function App() {
   const [prUrl, setPrUrl] = useState('')
   const [prResult, setPrResult] = useState<GitHubPRReview | null>(null)
   const [accessibleRepos, setAccessibleRepos] = useState<Array<{ full_name: string; owner: string; name: string }>>([])
-  const [selectedRepo, setSelectedRepo] = useState('')
-  const [selectedPrNumber, setSelectedPrNumber] = useState('')
   const [deliveryId, setDeliveryId] = useState('')
   const [statusToken, setStatusToken] = useState('')
   const [webhookActions, setWebhookActions] = useState<GitHubWebhookActionStatus | null>(null)
   const [webhookStatusError, setWebhookStatusError] = useState('')
   const [recoverReviewId, setRecoverReviewId] = useState('')
   const [recoverCandidateId, setRecoverCandidateId] = useState('')
-  const [activePage, setActivePage] = useState<'review' | 'settings' | 'github'>(() =>
+  const [activity, setActivity] = useState('')
+  const [activePage, setActivePage] = useState<keyof typeof pages>(() =>
     window.location.pathname === '/settings' || window.location.pathname === '/setup' || window.location.pathname === '/password-reset'
       ? 'settings' : 'review')
 
@@ -87,6 +93,31 @@ export default function App() {
       window.removeEventListener('admin-session-updated', authenticated)
     }
   }, [])
+
+  useEffect(() => {
+    const reset = () => {
+      setAccessibleRepos([])
+      setPrResult(null)
+      setActivity('')
+      try { localStorage.removeItem('critique.repository') } catch { /* Storage is optional. */ }
+    }
+    window.addEventListener('github-credentials-changed', reset)
+    window.addEventListener('admin-session-expired', reset)
+    return () => {
+      window.removeEventListener('github-credentials-changed', reset)
+      window.removeEventListener('admin-session-expired', reset)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!adminAuthenticated || accessibleRepos.length || !(activePage === 'knowledge' ||
+        (activePage === 'review' && reviewMode === 'github'))) return
+    let current = true
+    api.listGitHubRepositories().then(data => {
+      if (current) setAccessibleRepos(data.repositories)
+    }).catch(() => { if (current) setError('Connect GitHub to discover repositories.') })
+    return () => { current = false }
+  }, [activePage, adminAuthenticated, reviewMode, accessibleRepos.length])
 
   function updateCode(value: string) {
     workflowVersion.current += 1
@@ -156,23 +187,25 @@ export default function App() {
     }
   }
 
-  async function analyzePullRequest() {
+  async function analyzePullRequest(pullRequestUrl = prUrl.trim()) {
     setError('')
     setNotice('')
     setPrResult(null)
-    if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9][0-9]*\/?$/.test(prUrl.trim())) {
+    if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9][0-9]*\/?$/.test(pullRequestUrl)) {
       setError('Enter a canonical https://github.com/owner/repository/pull/number URL.')
       return
     }
     if (inFlight.current) return
     inFlight.current = true
     const requestVersion = ++prVersion.current
-    const pullRequestUrl = prUrl.trim()
+    setPrUrl(pullRequestUrl)
     setBusy('github')
+    setActivity('Review started · ' + pullRequestUrl)
     try {
       const result = await api.analyzeGitHubPR(pullRequestUrl)
       if (requestVersion !== prVersion.current) return
       setPrResult(result)
+      setActivity(result.repository + ' #' + result.number + ' · ' + result.completion_status)
       setNotice(result.completion_status === 'complete'
         ? 'Pull request review complete.'
         : result.completion_status === 'empty_pr'
@@ -183,7 +216,10 @@ export default function App() {
             ? 'The pull request could not be reviewed. Check per-file results.'
             : 'Partial review complete. Check skipped files and mapping notes.')
     } catch (requestError) {
-      if (requestVersion === prVersion.current) setError(requestError instanceof ApiError ? requestError.message : 'The pull request review failed.')
+      if (requestVersion === prVersion.current) {
+        setActivity('Review failed · ' + pullRequestUrl)
+        setError(requestError instanceof ApiError ? requestError.message : 'The pull request review failed.')
+      }
     } finally {
       inFlight.current = false
       setBusy('')
@@ -203,17 +239,6 @@ export default function App() {
     } catch (requestError) {
       if (requestVersion === prVersion.current) setError(requestError instanceof ApiError ? requestError.message : 'Repository discovery failed. Configure administrator GitHub credentials first.')
     } finally { inFlight.current = false; setBusy('') }
-  }
-
-  function applySelectedRepository() {
-    const number = Number(selectedPrNumber)
-    const repository = accessibleRepos.find((item) => item.full_name === selectedRepo)
-    if (!repository || !Number.isSafeInteger(number) || number < 1) {
-      setError('Select a discovered repository and enter a valid pull request number.')
-      return
-    }
-    setPrUrl(`https://github.com/${repository.full_name}/pull/${number}`)
-    setError('')
   }
 
   async function inspectWebhookActions() {
@@ -239,40 +264,6 @@ export default function App() {
       inFlight.current = false
       setBusy('')
     }
-  }
-
-  async function reconcileWebhookAction(actionId: string) {
-    const token = statusToken.trim()
-    if (!token) {
-      setWebhookStatusError('Enter the webhook status token again to reconcile this external write outcome.')
-      return
-    }
-    if (inFlight.current) return
-    inFlight.current = true
-    const requestVersion = ++prVersion.current
-    setStatusToken('')
-    setWebhookStatusError('')
-    setBusy('webhook-reconcile')
-    try {
-      const result = await api.reconcileWebhookAction(deliveryId.trim(), actionId, token)
-      if (requestVersion !== prVersion.current) return
-      setWebhookActions((current) => current ? {
-        ...current,
-        actions: current.actions.map((action) => action.action_id !== actionId ? action : {
-          ...action,
-          publication_status: result.status === 'not_published' ? 'failed' : result.status,
-          github_comment_id: result.github_comment_id ?? action.github_comment_id,
-          failure_code: result.status === 'not_published' ? 'reconciled_comment_absent_retry_requires_operator' : action.failure_code,
-        }),
-      } : current)
-      setNotice(result.status === 'published'
-        ? 'A matching GitHub comment already exists; the action is reconciled as published.'
-        : result.status === 'not_published'
-          ? 'No matching comment was found. An administrator can request a policy-checked retry in GitHub Integration settings.'
-          : 'GitHub reported a stale revision. No retry was scheduled.')
-    } catch (requestError) {
-      if (requestVersion === prVersion.current) setWebhookStatusError(requestError instanceof ApiError ? requestError.message : 'GitHub action reconciliation failed.')
-    } finally { inFlight.current = false; setBusy('') }
   }
 
   function chooseFinding(finding: Finding) {
@@ -449,10 +440,15 @@ export default function App() {
 
   return <div className="app-shell">
     <aside className="sidebar">
-      <div className="brand-lockup"><div className="brand-mark"><span>c</span><i /></div><div><strong>critique</strong><small>AI CODE REVIEWER</small></div></div>
+      <div className="brand-lockup"><div className="brand-mark"><span>C</span><i /></div><div><strong>CodeMentor</strong><small>AI CODE REVIEWER</small></div></div>
       <div className="sidebar-section-label">WORKSPACE</div>
       <nav className="side-nav" aria-label="Main navigation">
-        <button className={`nav-item ${activePage === 'review' ? 'selected' : ''}`} type="button" onClick={() => setActivePage('review')}><span className="nav-symbol">⌘</span>Code review</button>
+        {(['overview', 'knowledge', 'prs', 'notifications', 'evaluation'] as const).map(page =>
+          <button key={page} type="button" className={'nav-item ' + (activePage === page ? 'selected' : '')}
+            onClick={() => setActivePage(page)}>{pages[page]}</button>)}
+        <button type="button" className={'nav-item ' + (activePage === 'review' && reviewMode === 'github' ? 'selected' : '')}
+          onClick={() => { setActivePage('review'); setReviewMode('github') }}>Repositories</button>
+        <button className={`nav-item ${activePage === 'review' && reviewMode === 'manual' ? 'selected' : ''}`} type="button" onClick={() => { setActivePage('review'); setReviewMode('manual') }}><span className="nav-symbol">⌘</span>Code review</button>
         <button className={`nav-item ${activePage === 'settings' ? 'selected' : ''}`} type="button" onClick={() => setActivePage('settings')}><span className="nav-symbol">⚙</span>AI Settings</button>
         <button className={`nav-item ${activePage === 'github' ? 'selected' : ''}`} type="button" onClick={() => setActivePage('github')}><span className="nav-symbol">◈</span>GitHub Integration</button>
       </nav>
@@ -464,21 +460,29 @@ export default function App() {
       </div>
       <div className="sidebar-bottom">
         <div className={`connection-state ${backendStatus}`}><span />{backendStatus === 'ready' ? 'API connected' : backendStatus === 'offline' ? 'API unavailable' : 'Connecting to API'}</div>
-        <div className="sidebar-footnote">Private workspace<br />Code stays in this session</div>
+        <div className="sidebar-footnote">Local workspace</div>
       </div>
     </aside>
 
     <main id="review" className="main-area">
       <header className="topbar">
-        <div className="breadcrumbs"><span>Workspace</span><b>/</b><strong>{activePage === 'review' ? 'Code review' : activePage === 'github' ? 'GitHub Integration' : 'AI Settings'}</strong></div>
+        <div className="breadcrumbs"><span>Workspace</span><b>/</b><strong>{pages[activePage]}</strong></div>
         <div className="topbar-right"><span className="python-pill"><span className="python-dot">●</span> Python only</span><button className="avatar" aria-label="User profile">S</button></div>
       </header>
 
       <div className="content-wrap">
-        {activePage !== 'review' ? <AISettings initialSection={activePage === 'github' ? 'github' : 'ai'} /> : <>
-        <section className="page-intro">
+        {activity && activePage !== 'notifications' && <div role="status" className="activity">{activity}</div>}
+        {activePage !== 'review' && activePage !== 'settings' && activePage !== 'github' && !adminAuthenticated ?
+          <section className="panel workspace-panel"><h1>{pages[activePage]}</h1>
+            <button className="primary-button" onClick={() => setActivePage('github')}>Sign in to CodeMentor</button></section> :
+          activePage === 'knowledge' ? <Knowledge repositories={accessibleRepos} /> :
+          activePage === 'notifications' ? <Notifications banner={activity} history={() => setActivePage('prs')} /> :
+          ['overview', 'prs', 'evaluation'].includes(activePage) ?
+            <iframe key={activePage} className="console-frame" title={pages[activePage]} src={'/console/index.html#' + activePage} /> :
+          activePage !== 'review' ? <AISettings key={activePage} initialSection={activePage === 'github' ? 'github' : 'ai'} /> : <>
+        {reviewMode === 'manual' && <><section className="page-intro">
           <div className="eyebrow"><span className="eyebrow-dot" /> EVIDENCE-GROUNDED REVIEW</div>
-          <h1>Ship code with <em>confidence.</em></h1>
+          <h1>Review Python code</h1>
           <p>Review Python with relevant evidence, inspect a proposed fix, and decide what happens next.</p>
         </section>
 
@@ -492,27 +496,29 @@ export default function App() {
           </div>
         </section>
 
+        </>}
         <div className="review-mode-switch" role="tablist" aria-label="Review source">
           <button role="tab" aria-selected={reviewMode === 'manual'} className={reviewMode === 'manual' ? 'active' : ''} onClick={() => { prVersion.current += 1; setReviewMode('manual'); setError(''); setNotice('') }}>Manual code</button>
           <button role="tab" aria-selected={reviewMode === 'github'} className={reviewMode === 'github' ? 'active' : ''} onClick={() => { prVersion.current += 1; setReviewMode('github'); setError(''); setNotice('') }}>GitHub pull request</button>
         </div>
 
         {reviewMode === 'github' && <section className="panel pr-panel">
-          <div className="panel-heading"><div><div className="panel-kicker">READ-ONLY GITHUB REVIEW</div><h2>Review a pull request</h2></div></div>
+          <div className="panel-heading"><div><div className="panel-kicker">GITHUB</div><h2>Review a pull request</h2></div></div>
+          <PullPicker repositories={accessibleRepos} busy={!!busy} discovering={busy === 'repo-discovery'}
+            discover={discoverPRRepositories} review={analyzePullRequest}
+            notify={message => { setActivity(message); setActivePage('notifications') }} />
           <form className="pr-form" onSubmit={(event) => { event.preventDefault(); void analyzePullRequest() }}>
             <label htmlFor="github-pr-url">GitHub pull request URL</label>
-            <div className="settings-actions"><button className="secondary-button" type="button" disabled={!!busy} onClick={() => void discoverPRRepositories()}>{busy === 'repo-discovery' ? 'Discovering…' : 'Discover accessible repositories'}</button></div>
-            {accessibleRepos.length > 0 && <div className="pr-repository-select"><label htmlFor="pr-repository">Configured repository</label><select id="pr-repository" value={selectedRepo} onChange={(event) => setSelectedRepo(event.target.value)}><option value="">Choose repository…</option>{accessibleRepos.map((repo) => <option key={repo.full_name} value={repo.full_name}>{repo.full_name}</option>)}</select><label htmlFor="pr-number">PR number</label><input id="pr-number" type="number" min="1" step="1" value={selectedPrNumber} onChange={(event) => setSelectedPrNumber(event.target.value)} /><button className="secondary-button" type="button" onClick={applySelectedRepository}>Use selected repository</button></div>}
             <div className="pr-input-row"><input id="github-pr-url" type="url" autoComplete="url" placeholder="https://github.com/owner/repository/pull/123" value={prUrl} onChange={(event) => { prVersion.current += 1; setPrUrl(event.target.value); setPrResult(null) }} disabled={busy === 'github'} />
               <button className="primary-button" type="submit" disabled={busy === 'github' || !prUrl.trim()}>{busy === 'github' ? <><span className="spinner" /> Analyzing…</> : <>Analyze PR <span aria-hidden="true">→</span></>}</button>
             </div>
-            <small>Public repositories can be read without a token. Private repositories need a backend GITHUB_TOKEN with read access. Manual analysis is always read-only; webhook comment publication is separately configured and off by default. Autonomous fixing and commit execution are disabled.</small>
+            <small>Review reads the PR without publishing. To post suggestions, open Preview files and confirm Review and fix. Automatic fixes require repository and server opt-in.</small>
           </form>
           <div className="pr-form webhook-status-form">
             <div className="panel-kicker">WEBHOOK ACTION STATUS</div>
             <label htmlFor="webhook-delivery-id">Delivery ID</label>
-            <div className="pr-input-row"><input id="webhook-delivery-id" value={deliveryId} onChange={(event) => { prVersion.current += 1; setDeliveryId(event.target.value); setWebhookActions(null) }} placeholder="GitHub delivery UUID" autoComplete="off" disabled={busy === 'webhook-status' || busy === 'webhook-reconcile'} />
-              <input id="webhook-status-token" type="password" value={statusToken} onChange={(event) => setStatusToken(event.target.value)} placeholder="Status token (not saved)" autoComplete="off" disabled={busy === 'webhook-status' || busy === 'webhook-reconcile'} />
+            <div className="pr-input-row"><input id="webhook-delivery-id" value={deliveryId} onChange={(event) => { prVersion.current += 1; setDeliveryId(event.target.value); setWebhookActions(null) }} placeholder="GitHub delivery UUID" autoComplete="off" disabled={busy === 'webhook-status'} />
+              <input id="webhook-status-token" type="password" value={statusToken} onChange={(event) => setStatusToken(event.target.value)} placeholder="Status token (not saved)" autoComplete="off" disabled={busy === 'webhook-status'} />
               <button className="secondary-button" type="button" disabled={busy === 'webhook-status'} onClick={() => void inspectWebhookActions()}>{busy === 'webhook-status' ? 'Loading…' : 'Check status'}</button>
             </div>
             <small>The status token is sent only with this request and cleared afterward. Webhook results stay behind the backend status-token check.</small>
@@ -544,10 +550,8 @@ export default function App() {
                   <b>{label}</b><small>Action {action.action_id} · {action.finding_id} · {action.lifecycle_state || action.publication_status.replaceAll('_', ' ')}</small>
                   <small>Verification: {action.verification_status || 'not reported'} · GitHub comment: {action.github_comment_id ?? 'none'} · Commit: {action.commit_sha || 'not confirmed'}</small>
                   {action.execution_evidence?.candidate?.candidate_branch && <small>Candidate branch: {action.execution_evidence.candidate.candidate_branch} · candidate SHA: {action.execution_evidence.candidate.candidate_sha?.slice(0, 12) || 'not reported'}</small>}
-                  {action.action_type === 'autonomous_fix' && <small>Confidence: {action.execution_evidence?.confidence?.calibrated ? `${((action.execution_evidence.confidence.calibrated_confidence || 0) * 100).toFixed(1)}% calibrated` : 'Not verified'} · Behavioral: {action.execution_evidence?.behavioral?.status || 'Not Run'} · Candidate CI: {action.execution_evidence?.ci?.status || 'Not Run'}</small>}
                   {action.failure_code && <small>Failure: {action.failure_code}</small>}
                   {!!action.policy_decision?.denial_reasons?.length && <small>{action.policy_decision.denial_reasons.join(', ')}</small>}
-                  {['unknown', 'requires_reconciliation'].includes(action.publication_status) && <button className="secondary-button" type="button" disabled={!!busy || !statusToken.trim()} onClick={() => void reconcileWebhookAction(action.action_id)}>{busy === 'webhook-reconcile' ? 'Reconciling…' : action.action_type === 'autonomous_fix' ? 'Reconcile commit status' : 'Reconcile comment status'}</button>}
                 </div>
               })}
             </div>}
@@ -577,6 +581,8 @@ export default function App() {
                 {file.skip_reason && <div className="pr-file-note">{file.review_status === 'skipped' ? `Skipped: ${file.skip_reason}` : `Review note: ${file.skip_reason}`}</div>}
                 {file.error_code && <div className="pr-file-note">File review failed: {file.error_code}</div>}
                 {file.review_summary && <p className="pr-file-summary">{file.review_summary}</p>}
+                {file.evidence.filter(item => item.source_family === 'project_document').map(item =>
+                  <details key={item.evidence_id}><summary>Project reference · {item.rule_identifier}</summary><p>{item.text}</p></details>)}
                 {file.findings.map((finding) => <div className="pr-finding" key={finding.finding_id}>
                   <div className="pr-finding-heading"><strong>{finding.title}</strong><span>{finding.severity || finding.risk_priority || finding.issue_type}</span></div>
                   <small>{finding.origin === 'static' ? 'Static Analysis' : finding.also_detected_by?.includes('static') ? 'AI/RAG + Static Analysis' : 'AI/RAG'}{finding.rule_id ? ` · ${finding.rule_id}` : ''}{finding.source_line ? ` · line ${finding.source_line}` : ''}</small>
@@ -689,7 +695,7 @@ export default function App() {
         </>}
         </>}
         {error && error.includes('Administrator sign-in') && <button className="secondary-button" type="button" onClick={openAdminSettings}>Open AI Settings</button>}
-        <footer className="page-footer"><span>CRITIQUE <i>·</i> EVIDENCE-GROUNDED CODE REVIEW</span><span>Syntax checks do not replace tests or human review.</span></footer>
+        <footer className="page-footer"><span>CODEMENTOR <i>·</i> EVIDENCE-GROUNDED CODE REVIEW</span><span>Syntax checks do not replace tests or human review.</span></footer>
       </div>
     </main>
   </div>
